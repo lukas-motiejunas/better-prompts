@@ -106,3 +106,58 @@ def test_settings_have_the_approved_defaults_and_can_change(store):
 def test_settings_reject_values_that_could_become_cli_flags_or_are_invalid(store, bad):
     with pytest.raises(ValueError):
         store.update_settings(bad)
+
+
+# --- voice rewrite proposals and their (single) application -------------------------------
+
+
+def _rewrite(store, rid, **kw):
+    base = dict(revision_id=rid, mode="fast", instruction="", tells=[{"kind": "filler"}], proposed="# new",
+                changes=["c"], pieces=[{"id": 1, "before": "# d", "after": "# new", "blocked": []}],
+                calls=[CallStats("voice", "haiku", "low", 10, cost_usd=0.25)], audit=None, audit_error=None)
+    base.update(kw)
+    return store.add_rewrite(**base)
+
+
+@pytest.mark.parametrize("table", ["rewrites", "rewrite_applications"])
+def test_rewrite_tables_are_append_only_too(store, table):
+    sid = store.create_session()
+    src = store.add_source(sid, "original")
+    base = _rev(store, sid, src)
+    rw = _rewrite(store, base)
+    store.apply_rewrite(rw, accepted=[1], revision=dict(
+        session_id=sid, source_id=src, draft="# new", changes=["r"], guidance={}, instruction="",
+        mode="fast", kind="rewrite", parent_id=base, questions=[], calls=[]))
+    with store._lock:
+        with pytest.raises(sqlite3.DatabaseError, match="append-only"):
+            store._db.execute(f"UPDATE {table} SET created_at = created_at")
+        with pytest.raises(sqlite3.DatabaseError, match="append-only"):
+            store._db.execute(f"DELETE FROM {table}")
+
+
+def test_a_rewrite_round_trips_and_records_its_single_application(store):
+    sid = store.create_session()
+    src = store.add_source(sid, "original")
+    base = _rev(store, sid, src)
+    rw = _rewrite(store, base)
+    got = store.get_rewrite(rw)
+    assert (got["revision_id"], got["proposed"], got["applied"]) == (base, "# new", None)
+    assert got["pieces"][0]["after"] == "# new" and got["calls"][0]["cost_usd"] == 0.25
+    assert store.latest_rewrite_for(base)["id"] == rw
+    rev = dict(session_id=sid, source_id=src, draft="# new", changes=["r"], guidance={}, instruction="",
+               mode="fast", kind="rewrite", parent_id=base, questions=[], calls=[])
+    new_rid = store.apply_rewrite(rw, accepted=[1], revision=rev)
+    assert store.get_rewrite(rw)["applied"] == {"revision_id": new_rid, "accepted": [1]}
+    assert store.get_revision(new_rid)["kind"] == "rewrite"
+    # A second application fails at the database and leaves no orphan revision behind.
+    with pytest.raises(sqlite3.IntegrityError):
+        store.apply_rewrite(rw, accepted=[1], revision=rev)
+    assert len(store.list_revisions(sid)) == 2
+
+
+def test_session_cost_includes_rewrite_calls(store):
+    sid = store.create_session()
+    src = store.add_source(sid, "x")
+    base = _rev(store, sid, src, calls=[CallStats("rewrite", "haiku", "low", 1, cost_usd=0.5)])
+    _rewrite(store, base)
+    assert store.session_cost(sid) == pytest.approx(0.75)

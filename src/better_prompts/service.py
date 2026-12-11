@@ -10,6 +10,15 @@ RULES (tests/test_service.py):
 - Every answer given so far in the session is sent with each pass (latest answer wins).
 - The draft goes to the engine only as data: `previous_draft` to revise, or the audited
   `draft`. It is never sent as an instruction or as the source.
+
+THE OPTIONAL VOICE REWRITE (tests/test_rewrite_service.py):
+- Opt-in only: `propose_rewrite` runs when the owner asks, never from `run_pass`.
+- A proposal is not a revision. It stores the model's draft split into hunks, each with its
+  meaning-gate reasons (meaning.py). Deep mode also asks Claude to judge the hunks the gate
+  let through; a "changed" verdict, or a missing one, blocks that hunk too.
+- `apply_rewrite` builds ONE new revision from the accepted hunks only. It refuses blocked
+  or unknown hunks, an empty choice, a second application, and a base that is no longer
+  the latest revision. It makes no CLI call.
 """
 
 from __future__ import annotations
@@ -17,8 +26,11 @@ from __future__ import annotations
 from dataclasses import asdict
 
 from .engine import Engine
-from .models import Answer, AuditRequest, EngineError, Guidance, PassRequest
+from .hunks import align, apply_hunks, hunks_of
+from .meaning import meaning_check
+from .models import Answer, AuditRequest, EngineError, Guidance, MeaningAuditRequest, PassRequest, RewriteRequest
 from .store import Store
+from .tells import lint
 
 MODES = ("fast", "deep")
 
@@ -114,3 +126,105 @@ def restore_revision(store: Store, revision_id: int) -> int:
         questions=[],
         calls=[],
     )
+
+
+# --- the optional voice rewrite --------------------------------------------------------------
+
+
+def _latest_or_refuse(store: Store, revision_id: int) -> dict:
+    rev = store.get_revision(revision_id)
+    if not rev:
+        raise LookupError(f"no revision {revision_id}")
+    latest = store.latest_revision(rev["session_id"])
+    if latest["id"] != rev["id"]:
+        raise ValueError(
+            f"Revision {rev['number']} is not the latest revision; rewrite the latest one (r{latest['number']})."
+        )
+    return rev
+
+
+def propose_rewrite(store: Store, engine: Engine, *, revision_id: int, mode: str, instruction: str) -> int:
+    if mode not in MODES:
+        raise ValueError(f"mode must be one of {MODES}")
+    rev = _latest_or_refuse(store, revision_id)
+    settings = store.get_settings()
+    model, effort = settings[f"{mode}_model"], settings[f"{mode}_effort"]
+    tells = [t.to_dict() for t in lint(rev["draft"])]
+    result = engine.run_rewrite(
+        RewriteRequest(draft=rev["draft"], tells=tuple(tells), model=model, effort=effort, instruction=instruction)
+    )
+
+    pieces = align(rev["draft"], result.draft)
+    hunks = hunks_of(pieces)
+    names_context = rev["draft"] + "\n" + result.draft
+    for h in hunks:
+        h["blocked"] = meaning_check(h["before"], h["after"], context=names_context)
+
+    calls = [result.stats]
+    audit = audit_error = None
+    if mode == "deep":
+        open_hunks = [h for h in hunks if not h["blocked"]]
+        if not open_hunks:
+            audit = {"summary": "No hunk passed the deterministic checks, so no audit call was made."}
+        else:
+            try:
+                a = engine.run_meaning_audit(MeaningAuditRequest(
+                    hunks=tuple({"id": h["id"], "before": h["before"], "after": h["after"]} for h in open_hunks),
+                    model=model, effort=effort,
+                ))
+                calls.append(a.stats)
+                verdicts = {v.hunk: v for v in a.verdicts}
+                for h in open_hunks:
+                    v = verdicts.get(h["id"])
+                    if v is None:
+                        h["blocked"].append({"check": "audit", "why": "The meaning audit gave no verdict for this hunk."})
+                    elif not v.same:
+                        h["blocked"].append({"check": "audit", "why": f"Claude audit: {v.reason or 'the meaning changed.'}"})
+                    else:
+                        h["audit"] = v.reason or "same meaning"
+                audit = {"summary": a.summary}
+            except EngineError as e:
+                # ASSUMED: a failed audit does not block the hunks (the gate still has); the
+                # page shows the failure next to them, and the owner can run Deep again.
+                audit_error = str(e)
+
+    return store.add_rewrite(
+        revision_id=rev["id"], mode=mode, instruction=instruction, tells=tells, proposed=result.draft,
+        changes=result.changes, pieces=pieces, calls=calls, audit=audit, audit_error=audit_error,
+    )
+
+
+def _ids(xs) -> str:
+    return ", ".join(map(str, xs)) or "none"
+
+
+def apply_rewrite(store: Store, rewrite_id: int, *, accepted: list[int]) -> int:
+    rw = store.get_rewrite(rewrite_id)
+    if not rw:
+        raise LookupError(f"no rewrite {rewrite_id}")
+    if rw["applied"]:
+        raise ValueError("This rewrite was already applied (as a new revision).")
+    base = _latest_or_refuse(store, rw["revision_id"])
+    hunks = {h["id"]: h for h in hunks_of(rw["pieces"])}
+    chosen = set(accepted)
+    for hid in sorted(chosen):
+        if hid not in hunks:
+            raise ValueError(f"no hunk {hid} in this rewrite")
+        if hunks[hid]["blocked"]:
+            raise ValueError(f"hunk {hid} is blocked: {hunks[hid]['blocked'][0]['why']}")
+    if not chosen:
+        raise ValueError("Accept at least one hunk; with none accepted the draft would not change.")
+
+    blocked = [i for i, h in hunks.items() if h["blocked"]]
+    rejected = [i for i in hunks if i not in chosen and i not in blocked]
+    changes = [
+        f"Rewrite for voice (proposal {rw['id']}, {rw['mode']}): accepted {len(chosen)} of {len(hunks)} hunks "
+        f"({_ids(sorted(chosen))}).",
+        f"Rejected by you: {_ids(rejected)}. Blocked by the meaning check: {_ids(blocked)}.",
+    ]
+    return store.apply_rewrite(rw["id"], accepted=sorted(chosen), revision=dict(
+        session_id=base["session_id"], source_id=base["source_id"],
+        draft=apply_hunks(rw["pieces"], chosen), changes=changes, guidance=base["guidance"],
+        instruction=rw["instruction"], mode=rw["mode"], kind="rewrite", parent_id=base["id"],
+        questions=[], calls=[],
+    ))

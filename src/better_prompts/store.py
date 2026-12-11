@@ -1,6 +1,7 @@
 """SQLite storage for sessions, sources, revisions, questions, answers, CLI calls and settings.
 
-AXIOM: sources, revisions, questions and calls are append-only. Triggers make the
+AXIOM: sources, revisions, questions, calls, rewrites and rewrite_applications are
+append-only. Triggers make the
 database ABORT any UPDATE or DELETE on them, so the source is never overwritten and every
 revision is kept even if application code someday tries otherwise. Only `answers`
 (the owner may change an answer), `settings` and session titles are mutable.
@@ -20,7 +21,7 @@ from pathlib import Path
 
 from .models import CallStats, Question
 
-APPEND_ONLY = ("sources", "revisions", "questions", "calls")
+APPEND_ONLY = ("sources", "revisions", "questions", "calls", "rewrites", "rewrite_applications")
 
 DEFAULT_SETTINGS = {
     "fast_model": "haiku",
@@ -51,7 +52,7 @@ CREATE TABLE IF NOT EXISTS revisions (
     number INTEGER NOT NULL,
     source_id INTEGER NOT NULL REFERENCES sources(id),
     parent_id INTEGER REFERENCES revisions(id),
-    kind TEXT NOT NULL,              -- 'pass' | 'restore'
+    kind TEXT NOT NULL,              -- 'pass' | 'restore' | 'rewrite'
     mode TEXT,                       -- 'fast' | 'deep' | NULL for restore
     draft TEXT NOT NULL,
     changes_json TEXT NOT NULL,
@@ -87,6 +88,29 @@ CREATE TABLE IF NOT EXISTS calls (
     cli_duration_ms INTEGER,
     cost_usd REAL,
     usage_json TEXT NOT NULL
+);
+-- A voice rewrite PROPOSAL for one revision. It is not a revision: it holds every hunk
+-- with its meaning-check result, and the CLI calls (and their cost) it took.
+CREATE TABLE IF NOT EXISTS rewrites (
+    id INTEGER PRIMARY KEY,
+    revision_id INTEGER NOT NULL REFERENCES revisions(id),  -- the draft that was rewritten
+    mode TEXT NOT NULL,              -- 'fast' | 'deep' (deep adds the meaning audit)
+    instruction TEXT NOT NULL,
+    tells_json TEXT NOT NULL,
+    proposed TEXT NOT NULL,          -- the model's whole draft, as returned
+    changes_json TEXT NOT NULL,
+    pieces_json TEXT NOT NULL,       -- hunks.align() output; each hunk has `blocked` reasons
+    calls_json TEXT NOT NULL,
+    audit_json TEXT,
+    audit_error TEXT,
+    created_at TEXT NOT NULL
+);
+-- The user's per-hunk decision. The primary key makes a proposal applicable once.
+CREATE TABLE IF NOT EXISTS rewrite_applications (
+    rewrite_id INTEGER PRIMARY KEY REFERENCES rewrites(id),
+    revision_id INTEGER NOT NULL REFERENCES revisions(id),  -- the revision it produced
+    accepted_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
@@ -150,13 +174,21 @@ class Store:
             return self._db.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone() is not None
 
     def session_cost(self, session_id: int) -> float:
+        """Every CLI call of the session: passes and audits, plus voice rewrite proposals
+        (applied or not; the call cost money either way)."""
         with self._lock:
             row = self._db.execute(
                 """SELECT COALESCE(SUM(c.cost_usd), 0) FROM calls c
                    JOIN revisions r ON r.id = c.revision_id WHERE r.session_id = ?""",
                 (session_id,),
             ).fetchone()
-        return float(row[0])
+            rewrites = self._db.execute(
+                """SELECT w.calls_json FROM rewrites w
+                   JOIN revisions r ON r.id = w.revision_id WHERE r.session_id = ?""",
+                (session_id,),
+            ).fetchall()
+        extra = sum(c.get("cost_usd") or 0 for w in rewrites for c in json.loads(w["calls_json"]))
+        return float(row[0]) + extra
 
     # --- sources ----------------------------------------------------------------------
 
@@ -206,31 +238,41 @@ class Store:
         audit_error: str | None = None,
     ) -> int:
         with self._lock, self._db:
-            number = self._db.execute(
-                "SELECT COALESCE(MAX(number), 0) + 1 FROM revisions WHERE session_id = ?", (session_id,)
-            ).fetchone()[0]
-            rid = self._db.execute(
-                """INSERT INTO revisions (session_id, number, source_id, parent_id, kind, mode, draft,
-                       changes_json, guidance_json, instruction, audit_json, audit_error, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (session_id, number, source_id, parent_id, kind, mode, draft, json.dumps(changes),
-                 json.dumps(guidance), instruction, json.dumps(audit) if audit is not None else None,
-                 audit_error, _now()),
-            ).lastrowid
-            for i, q in enumerate(questions):
-                self._db.execute(
-                    """INSERT INTO questions (revision_id, idx, text, options_json, default_option, stakes, why)
-                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                    (rid, i, q.text, json.dumps(q.options), q.default, q.stakes, q.why),
-                )
-            for c in calls:
-                self._db.execute(
-                    """INSERT INTO calls (revision_id, kind, model, effort, wall_ms, cli_duration_ms,
-                           cost_usd, usage_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (rid, c.kind, c.model, c.effort, c.wall_ms, c.cli_duration_ms, c.cost_usd,
-                     json.dumps(c.usage)),
-                )
-            return rid
+            return self._insert_revision(
+                session_id=session_id, source_id=source_id, draft=draft, changes=changes,
+                guidance=guidance, instruction=instruction, mode=mode, kind=kind,
+                parent_id=parent_id, questions=questions, calls=calls, audit=audit,
+                audit_error=audit_error,
+            )
+
+    def _insert_revision(self, *, session_id, source_id, draft, changes, guidance, instruction, mode,
+                         kind, parent_id, questions, calls, audit=None, audit_error=None) -> int:
+        """The INSERTs of one revision. The caller holds the lock and the transaction."""
+        number = self._db.execute(
+            "SELECT COALESCE(MAX(number), 0) + 1 FROM revisions WHERE session_id = ?", (session_id,)
+        ).fetchone()[0]
+        rid = self._db.execute(
+            """INSERT INTO revisions (session_id, number, source_id, parent_id, kind, mode, draft,
+                   changes_json, guidance_json, instruction, audit_json, audit_error, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (session_id, number, source_id, parent_id, kind, mode, draft, json.dumps(changes),
+             json.dumps(guidance), instruction, json.dumps(audit) if audit is not None else None,
+             audit_error, _now()),
+        ).lastrowid
+        for i, q in enumerate(questions):
+            self._db.execute(
+                """INSERT INTO questions (revision_id, idx, text, options_json, default_option, stakes, why)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (rid, i, q.text, json.dumps(q.options), q.default, q.stakes, q.why),
+            )
+        for c in calls:
+            self._db.execute(
+                """INSERT INTO calls (revision_id, kind, model, effort, wall_ms, cli_duration_ms,
+                       cost_usd, usage_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (rid, c.kind, c.model, c.effort, c.wall_ms, c.cli_duration_ms, c.cost_usd,
+                 json.dumps(c.usage)),
+            )
+        return rid
 
     def list_revisions(self, session_id: int) -> list[dict]:
         with self._lock:
@@ -281,6 +323,73 @@ class Store:
         costs = [c["cost_usd"] for c in rev["calls"] if c["cost_usd"] is not None]
         rev["cost_usd"] = sum(costs) if costs else None
         return rev
+
+    # --- voice rewrite proposals ---------------------------------------------------------
+
+    def add_rewrite(self, *, revision_id: int, mode: str, instruction: str, tells: list[dict],
+                    proposed: str, changes: list[str], pieces: list[dict], calls: list[CallStats],
+                    audit: dict | None, audit_error: str | None) -> int:
+        calls_json = json.dumps([
+            {"kind": c.kind, "model": c.model, "effort": c.effort, "wall_ms": c.wall_ms,
+             "cli_duration_ms": c.cli_duration_ms, "cost_usd": c.cost_usd, "usage": c.usage}
+            for c in calls
+        ])
+        with self._lock, self._db:
+            return self._db.execute(
+                """INSERT INTO rewrites (revision_id, mode, instruction, tells_json, proposed, changes_json,
+                       pieces_json, calls_json, audit_json, audit_error, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (revision_id, mode, instruction, json.dumps(tells), proposed, json.dumps(changes),
+                 json.dumps(pieces), calls_json, json.dumps(audit) if audit is not None else None,
+                 audit_error, _now()),
+            ).lastrowid
+
+    def get_rewrite(self, rewrite_id: int) -> dict | None:
+        with self._lock:
+            r = self._db.execute("SELECT * FROM rewrites WHERE id = ?", (rewrite_id,)).fetchone()
+            app = self._db.execute(
+                "SELECT revision_id, accepted_json FROM rewrite_applications WHERE rewrite_id = ?", (rewrite_id,)
+            ).fetchone()
+        if not r:
+            return None
+        rw = dict(r)
+        for key in ("tells", "changes", "pieces", "calls"):
+            rw[key] = json.loads(rw.pop(f"{key}_json"))
+        audit_json = rw.pop("audit_json")
+        rw["audit"] = json.loads(audit_json) if audit_json else None
+        rw["applied"] = (
+            {"revision_id": app["revision_id"], "accepted": json.loads(app["accepted_json"])} if app else None
+        )
+        costs = [c["cost_usd"] for c in rw["calls"] if c["cost_usd"] is not None]
+        rw["cost_usd"] = sum(costs) if costs else None
+        return rw
+
+    def latest_rewrite_for(self, revision_id: int) -> dict | None:
+        with self._lock:
+            r = self._db.execute(
+                "SELECT id FROM rewrites WHERE revision_id = ? ORDER BY id DESC LIMIT 1", (revision_id,)
+            ).fetchone()
+        return self.get_rewrite(r["id"]) if r else None
+
+    def rewrite_that_made(self, revision_id: int) -> int | None:
+        """The proposal a 'rewrite' revision was applied from, if any."""
+        with self._lock:
+            r = self._db.execute(
+                "SELECT rewrite_id FROM rewrite_applications WHERE revision_id = ?", (revision_id,)
+            ).fetchone()
+        return r["rewrite_id"] if r else None
+
+    def apply_rewrite(self, rewrite_id: int, *, accepted: list[int], revision: dict) -> int:
+        """Insert the new revision and the application in ONE transaction: a second
+        application of the same proposal fails on the primary key and rolls both back."""
+        with self._lock, self._db:
+            rid = self._insert_revision(**revision)
+            self._db.execute(
+                "INSERT INTO rewrite_applications (rewrite_id, revision_id, accepted_json, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (rewrite_id, rid, json.dumps(sorted(accepted)), _now()),
+            )
+            return rid
 
     # --- answers ----------------------------------------------------------------------
 
