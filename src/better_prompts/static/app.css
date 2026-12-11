@@ -120,8 +120,9 @@ input, select, textarea {
 .confirm p { margin: 0 0 0.5rem; }
 .confirm .row { display: flex; gap: 0.5rem; }
 #deleted-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.4rem; font-size: 0.88rem; }
-#deleted-list li { display: flex; flex-wrap: wrap; gap: 0.3rem; align-items: center; }
-#deleted-list button { margin-left: auto; padding: 0.15rem 0.6rem; }
+#deleted-list li { display: grid; grid-template-columns: 1fr auto; gap: 0 0.5rem; align-items: center; }
+#deleted-list .hint { grid-column: 1; font-size: 0.8rem; }
+#deleted-list button { grid-column: 2; grid-row: 1 / span 2; padding: 0.15rem 0.6rem; }
 
 /* --- three columns --- */
 .columns {
@@ -230,7 +231,8 @@ input, select, textarea {
 #rendered pre code { background: none; padding: 0; }
 #rendered table { border-collapse: collapse; }
 #rendered th, #rendered td { border: 1px solid var(--line); padding: 0.2rem 0.5rem; }
-#raw, #diff {
+/* #diff-body, not #diff: the pane also holds the "Compare with" bar, which must not be pre-wrap. */
+#raw, #diff-body {
   font-family: var(--mono);
   font-size: 0.84rem;
   white-space: pre-wrap;
@@ -320,5 +322,6 @@ details.panel[open] summary { margin-bottom: 0.4rem; }
   .chatbar { position: sticky; bottom: 0; flex-wrap: wrap; }
   .out { border-left: 0; padding-left: 0; width: 100%; }
   .out button { flex: 1; }
+  #status { bottom: 7.8rem; } /* above the wrapped two-row chat bar, so Cancel and the input stay clear */
   .menu-body { position: fixed; left: 0.6rem; right: 0.6rem; width: auto; top: 3.2rem; }
 }

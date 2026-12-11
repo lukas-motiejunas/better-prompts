@@ -498,7 +498,7 @@ async function fillSessionMenu() {
         btn.addEventListener("click", () => restoreSession(d.id));
         return el("li", {},
           el("span", { textContent: `#${d.id} · ${d.title}` }),
-          el("span", { className: "hint", textContent: ` · deleted ${fmtWhen(d.deleted_at)}, restorable until ${fmtWhen(d.restorable_until)}` }),
+          el("span", { className: "hint", textContent: `Deleted ${fmtWhen(d.deleted_at)}; restorable until ${fmtWhen(d.restorable_until)}` }),
           btn);
       }),
     );

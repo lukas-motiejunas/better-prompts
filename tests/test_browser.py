@@ -247,6 +247,8 @@ def test_compare_any_two_revisions_in_the_diff_tab(server):
 
         page.click('[data-tab="diff"]')
         expect(page.locator("#diff-against")).to_have_value("")  # the source, as before
+        # the bar is not inside the pre-wrap diff text (seen in a screenshot: monospace, big gaps)
+        assert page.evaluate("getComputedStyle(document.querySelector('.diff-bar')).whiteSpace") == "normal"
         expect(page.locator("#diff del").first).to_contain_text("teh")
         expect(page.locator("#diff .diff-stats")).to_contain_text("Source → revision 2")
 
