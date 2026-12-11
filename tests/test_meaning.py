@@ -131,6 +131,10 @@ def test_fixing_the_not_x_but_y_tell_keeps_both_claims_or_is_blocked():
     before = "This is not a rewrite but a cleanup."
     assert meaning_check(before, "This is a cleanup, not a rewrite.") == []
     assert "negation" in checks(before, "This is a cleanup.")  # "not a rewrite" was a claim too
+    # Recorded by the first real run (STATUS.md, 2026-12-11): a comma inside X was blocked.
+    real = "It must stay under 90 seconds — not as a nice-to-have, but as a hard limit — so we act."
+    fixed = "It must stay under 90 seconds as a hard limit, not a nice-to-have, so we act."
+    assert meaning_check(real, fixed) == []
     # A "but" that opens a new clause is a real contrast, even after a "not".
     assert "connectives" in checks("It did not crash, but it was slow.", "It did not crash and it was slow.")
     assert "connectives" in checks("It did not crash but it was slow.", "It did not crash and it was slow.")

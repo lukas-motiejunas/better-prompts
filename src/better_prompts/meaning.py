@@ -185,8 +185,10 @@ _NOT_CONNECTIVE = re.compile(r"\b(?:so (?:far|much|many|long)|or so|and so on|ev
 # (the fix for that tell) keeps the "not", which the negation check still counts.
 # A "but" after a comma, or followed by a new subject ("but it was slow"), opens a clause:
 # that is a real contrast and still counts.
+# X itself has no comma; one comma right before "but" is allowed ("not as a nice-to-have,
+# but as a hard limit", recorded by the first real run).
 _CORRECTIVE_BUT = re.compile(
-    r"(\bnot\s+(?:only\s+|just\s+|merely\s+)?[^.;:!?,\n]{1,60}?\s+)but\b"
+    r"(\bnot\s+(?:only\s+|just\s+|merely\s+)?[^.;:!?,\n]{1,60}?,?\s+)but\b"
     r"(?!\s+(?:it|we|they|he|she|i|you|this|that|there|these|those)\b)"
 )
 
