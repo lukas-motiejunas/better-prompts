@@ -274,6 +274,7 @@ details.panel[open] summary { margin-bottom: 0.4rem; }
 
 /* --- narrow screens: stack, let the page scroll --- */
 /* Style tells and the voice rewrite (flag first; change only what the owner accepts). */
+#tells { max-height: 12.5rem; overflow: auto; } /* long lists scroll; the rewrite stays in view */
 #tells li { margin-bottom: 0.35rem; }
 #tells .loc { color: var(--muted); font-family: var(--mono); font-size: 0.78rem; }
 #tells .why { color: var(--muted); font-size: 0.8rem; }
@@ -291,7 +292,7 @@ details.panel[open] summary { margin-bottom: 0.4rem; }
 .applied { font-weight: 600; }
 .apply-bar {
   display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap;
-  position: sticky; bottom: 0; background: var(--bg); padding: 0.5rem 0;
+  position: sticky; bottom: 0; background: var(--panel); padding: 0.5rem 0;
 }
 
 @media (max-width: 900px) {

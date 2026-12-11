@@ -231,7 +231,8 @@ function renderTells(rev) {
   );
   $("#t-count").textContent = String(tells.length);
   $("#tells-panel").hidden = !tells.length;
-  $("#tells-panel").open = window.matchMedia("(min-width: 901px)").matches;
+  // Open on wide screens until a rewrite exists; then the review matters more than the list.
+  $("#tells-panel").open = window.matchMedia("(min-width: 901px)").matches && !rev.rewrite;
   $("#voice-form").hidden = !rev.is_latest; // only the latest draft can be rewritten
 }
 
