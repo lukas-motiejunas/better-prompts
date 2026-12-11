@@ -231,3 +231,39 @@ def test_cancel_a_running_pass_in_the_page(server):
     # the only failed request is the cancelled pass itself (409)
     assert [s for s, u in bad] == [409] and bad[0][1].endswith("/passes")
     assert errors == [] or all("409" in e for e in errors)
+
+
+def test_compare_any_two_revisions_in_the_diff_tab(server):
+    url, fake = server
+    expect = sync_api.expect
+    with sync_api.sync_playwright() as p:
+        browser, page, errors = _page(p, url)
+        page.fill("#source", SOURCE)
+        page.click("#send")
+        expect(page.locator("#revisions option")).to_have_count(1)
+        page.fill("#chat", "add the video part")
+        page.click("#send")
+        expect(page.locator("#revisions option")).to_have_count(2)
+
+        page.click('[data-tab="diff"]')
+        expect(page.locator("#diff-against")).to_have_value("")  # the source, as before
+        expect(page.locator("#diff del").first).to_contain_text("teh")
+        expect(page.locator("#diff .diff-stats")).to_contain_text("Source → revision 2")
+
+        page.locator("#diff-against").select_option(label="r1 · fast")
+        expect(page.locator("#diff .diff-stats")).to_contain_text("Revision 1 → revision 2")
+        expect(page.locator("#diff del")).to_have_count(0)  # the typo fix is in both
+        expect(page.locator("#diff ins").last).to_contain_text("add the video part")
+
+        # viewing r1: it is not offered against itself, and the choice falls back to the source
+        page.locator("#revisions").select_option(label="r1 · fast")
+        expect(page.locator("#diff-against option")).to_have_count(2)
+        expect(page.locator("#diff-against")).to_have_value("")
+        expect(page.locator("#diff-against option:checked")).to_have_text("Source")  # shown, not blank
+        expect(page.locator("#diff .diff-stats")).to_contain_text("Source → revision 1")
+        # and the other direction
+        page.locator("#diff-against").select_option(label="r2 · fast · add the video part")
+        expect(page.locator("#diff .diff-stats")).to_contain_text("Revision 2 → revision 1")
+        expect(page.locator("#diff del").last).to_contain_text("add the video part")
+        browser.close()
+    assert errors == []

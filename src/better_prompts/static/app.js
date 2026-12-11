@@ -156,24 +156,43 @@ function setTab(tab) {
 }
 for (const b of document.querySelectorAll(".tabs [data-tab]")) b.addEventListener("click", () => setTab(b.dataset.tab));
 
+// The Diff tab compares the shown revision with the source (default) or any other revision.
+function renderDiffChoices(rev) {
+  const sel = $("#diff-against");
+  const keep = sel.value;
+  const others = state.revisions.slice().reverse().filter((r) => r.id !== rev.id);
+  sel.replaceChildren(
+    el("option", { value: "", textContent: "Source" }),
+    ...others.map((r) => el("option", { value: String(r.id), textContent: revLabel(r) })),
+  );
+  sel.value = others.some((r) => String(r.id) === keep) ? keep : "";
+}
+$("#diff-against").addEventListener("change", loadDiff);
+
 async function loadDiff() {
   const rev = state.current;
   const pane = $("#diff");
+  const body = $("#diff-body");
   if (!rev) return;
-  if (pane.dataset.rev === String(rev.id)) return;
-  pane.textContent = "Computing diff…";
+  const against = $("#diff-against").value;
+  const key = `${rev.id}:${against}`;
+  if (pane.dataset.key === key) return;
+  pane.dataset.key = key;
+  body.textContent = "Computing diff…";
   try {
-    const d = await api("GET", `/api/revisions/${rev.id}/diff`);
-    pane.innerHTML = d.html; // escaped server-side
-    pane.prepend(
+    const d = await api("GET", `/api/revisions/${rev.id}/diff${against ? `?against=${against}` : ""}`);
+    if (pane.dataset.key !== key) return; // a newer choice was made meanwhile
+    body.innerHTML = d.html; // escaped server-side
+    const from = d.from.kind === "source" ? "Source" : `Revision ${d.from.number}`;
+    body.prepend(
       el("p", {
         className: "diff-stats",
-        textContent: `Source → revision ${rev.number}: ${d.stats.deleted_words} words removed (struck through), ${d.stats.inserted_words} added. Check every removal.`,
+        textContent: `${from} → revision ${rev.number}: ${d.stats.deleted_words} words removed (struck through), ${d.stats.inserted_words} added. Check every removal.`,
       }),
     );
-    pane.dataset.rev = String(rev.id);
   } catch (e) {
-    pane.textContent = `Diff failed: ${e.message}`;
+    pane.dataset.key = "";
+    body.textContent = `Diff failed: ${e.message}`;
   }
 }
 
@@ -351,7 +370,8 @@ function renderRevision(rev) {
   state.current = rev;
   $("#rendered").innerHTML = rev.html; // escaped server-side (raw HTML disabled)
   $("#raw").textContent = rev.draft;
-  $("#diff").dataset.rev = "";
+  $("#diff").dataset.key = "";
+  renderDiffChoices(rev);
   $("#pass-meta").textContent = passMeta(rev);
   $("#restore").hidden = rev.is_latest;
   $("#revisions").value = String(rev.id);
@@ -375,17 +395,19 @@ function renderRevision(rev) {
   if (state.tab === "diff") loadDiff();
 }
 
+function revLabel(r) {
+  const what = r.kind === "restore" ? "restored" : r.kind === "rewrite" ? "voice" : r.mode === "deep" ? "deep" : "fast";
+  const note = r.instruction ? ` · ${r.instruction.slice(0, 40)}` : "";
+  return `r${r.number} · ${what}${note}`;
+}
+
 function renderRevisionList() {
   const sel = $("#revisions");
   sel.replaceChildren(
     ...state.revisions
       .slice()
       .reverse()
-      .map((r) => {
-        const what = r.kind === "restore" ? "restored" : r.kind === "rewrite" ? "voice" : r.mode === "deep" ? "deep" : "fast";
-        const note = r.instruction ? ` · ${r.instruction.slice(0, 40)}` : "";
-        return el("option", { value: String(r.id), textContent: `r${r.number} · ${what}${note}` });
-      }),
+      .map((r) => el("option", { value: String(r.id), textContent: revLabel(r) })),
   );
   sel.disabled = !state.revisions.length;
 }

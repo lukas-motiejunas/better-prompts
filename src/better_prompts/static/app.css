@@ -246,6 +246,9 @@ details.panel[open] summary { margin-bottom: 0.4rem; }
 .status.missing { background: var(--del-bg); color: var(--del-fg); }
 .error { color: var(--warn); }
 
+.diff-bar { display: flex; gap: 0.5rem; align-items: center; margin-bottom: 0.5rem; font-size: 0.9rem; color: var(--muted); }
+.diff-bar select { max-width: 100%; color: var(--text); }
+
 /* --- chat bar --- */
 .chatbar {
   display: flex;

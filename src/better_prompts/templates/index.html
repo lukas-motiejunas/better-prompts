@@ -116,7 +116,12 @@
       </form>
       <div class="pane" data-pane="rendered" id="rendered"><p class="empty">Paste a source, set the guidance, then press Send.</p></div>
       <pre class="pane" data-pane="raw" id="raw" hidden></pre>
-      <div class="pane" data-pane="diff" id="diff" hidden></div>
+      <div class="pane" data-pane="diff" id="diff" hidden>
+        <div class="diff-bar">
+          <label>Compare with <select id="diff-against" title="The text this revision is compared with: the source, or any other revision"></select></label>
+        </div>
+        <div id="diff-body"></div>
+      </div>
       <div class="pane" data-pane="audit" id="audit" hidden></div>
       <div class="pane" data-pane="rewrite" id="rewrite-pane" hidden></div>
     </section>

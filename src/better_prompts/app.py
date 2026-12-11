@@ -191,12 +191,22 @@ def create_app(*, store: Store, engine: Engine) -> FastAPI:
         return revision_payload(rev_id)
 
     @app.get("/api/revisions/{rev_id}/diff")
-    def revision_diff(rev_id: int):
+    def revision_diff(rev_id: int, against: int | None = None):
+        """Source -> this revision; or, with `against`, that revision's draft -> this one."""
         rev = store.get_revision(rev_id)
         if not rev:
             raise HTTPException(404, "No such revision")
-        html, stats = diff_html(store.get_source(rev["source_id"])["text"], rev["draft"])
-        return {"html": html, "stats": stats}
+        if against is None:
+            old, frm = store.get_source(rev["source_id"])["text"], {"kind": "source"}
+        else:
+            other = store.get_revision(against)
+            if not other:
+                raise HTTPException(404, "No such revision to compare with")
+            if other["session_id"] != rev["session_id"]:
+                raise HTTPException(400, "Compare revisions of the same session only.")
+            old, frm = other["draft"], {"kind": "revision", "id": other["id"], "number": other["number"]}
+        html, stats = diff_html(old, rev["draft"])
+        return {"html": html, "stats": stats, "from": frm}
 
     @app.post("/api/revisions/{rev_id}/restore", status_code=201)
     def restore(rev_id: int):

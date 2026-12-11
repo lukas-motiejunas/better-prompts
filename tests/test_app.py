@@ -315,3 +315,35 @@ def test_a_foreign_origin_cannot_cancel(client):
     r = client.post(f"/api/sessions/{sid}/cancel", json={}, headers={"Origin": "http://evil.example"})
     assert r.status_code == 403
     assert client.post(f"/api/sessions/{sid}/cancel", content=b"x", headers={"Content-Type": "text/plain"}).status_code == 415
+
+
+# --- revision-to-revision diff --------------------------------------------------------------
+
+
+def test_diff_between_any_two_revisions(client):
+    sid = _session(client)
+    r1 = _run(client, sid).json()["id"]
+    r2 = _run(client, sid, instruction="add the video part").json()["id"]
+    # default: source -> revision, as before
+    d = client.get(f"/api/revisions/{r2}/diff").json()
+    assert d["from"] == {"kind": "source"} and "<del>teh" in d["html"]
+    # r1 -> r2: only the instruction section was added; the fixed typo is not a change any more
+    d = client.get(f"/api/revisions/{r2}/diff", params={"against": r1}).json()
+    assert d["from"] == {"kind": "revision", "id": r1, "number": 1}
+    assert "<ins>" in d["html"] and "add the video part" in d["html"] and "<del>" not in d["html"]
+    assert d["stats"]["deleted_words"] == 0 and d["stats"]["inserted_words"] > 0
+    # either direction
+    d = client.get(f"/api/revisions/{r1}/diff", params={"against": r2}).json()
+    assert "<del>" in d["html"] and "<ins>" not in d["html"]
+
+
+def test_a_revision_diff_is_escaped_and_stays_inside_one_session(client, fake, monkeypatch):
+    sid = _session(client)
+    r1 = _run(client, sid).json()["id"]
+    r2 = _run(client, sid, instruction="<script>alert(1)</script>").json()["id"]
+    html = client.get(f"/api/revisions/{r2}/diff", params={"against": r1}).json()["html"]
+    assert "<script>" not in html and "&lt;script&gt;" in html
+    other = _run(client, _session(client)).json()["id"]
+    r = client.get(f"/api/revisions/{r2}/diff", params={"against": other})
+    assert r.status_code == 400 and "same session" in r.json()["detail"]
+    assert client.get(f"/api/revisions/{r2}/diff", params={"against": 999}).status_code == 404
