@@ -1,0 +1,107 @@
+# scrub.toml: what this project removes before sharing. Each owner decides per project.
+# Every command is a dry run until you add --apply. Docs: README.md of scrub.
+version = 1
+
+# Trailer lines to remove from commit and tag messages. Matched ONLY in the trailer block
+# (the last paragraph, when every line is `Token: value`), so prose in the body is never
+# touched. Globs: `*` and `?` only; `[` is literal. The token is case-insensitive.
+# Protected in code: Signed-off-by is never removed, and a Co-authored-by line is removed
+# only when it matches one of these patterns (human co-authors stay).
+remove_trailers = [
+    "Co-Authored-By: Claude*",
+    "Co-authored-by: *noreply@anthropic.com*",
+]
+
+# Whole lines to remove anywhere in a message except the subject line.
+# Same glob rules as above. The badge line Claude Code adds is the default.
+remove_lines = [
+    "*Generated with [Claude Code]*",
+    "*Generated with Claude Code*",
+]
+
+# Personal and tool state. gitignore pattern rules (a trailing / means a directory).
+# `scrub git` untracks these and adds them to .gitignore; the files stay on disk.
+# `scrub git --history` removes them from every commit.
+# Protected in code: LICENSE, LICENCE, COPYING, NOTICE, AUTHORS, CREDITS files are never
+# removed; a pattern that matches one is an error.
+remove_paths = [
+    ".claude/settings.local.json",
+    ".claude/**/*.local.*",
+    "CLAUDE.local.md",
+    ".superpowers/",
+    ".remember/",
+]
+
+# true adds `.claude/` and `CLAUDE.md` to remove_paths. keep_paths still wins, so empty
+# keep_paths too if the shared .claude/settings.json and hooks should go as well.
+remove_whole_claude_dir = false
+
+# Never removed, even when a remove_paths pattern matches (shared team config).
+keep_paths = [
+    ".claude/settings.json",
+    ".claude/hooks/",
+]
+
+# commit-msg hook mode (after `scrub hook install`): off | warn | strip | block.
+hook = "strip"
+
+# Where `scrub git --history --apply` writes its git bundle BEFORE rewriting.
+# Keep it outside the repo: an in-repo backup branch gets rewritten too.
+backup_dir = "~/.scrub/backups"
+
+# `scrub docs`: boilerplate lines to delete from the `include` files (gitignore patterns).
+# patterns: whole-line globs (`*` and `?` only, `[` is literal) or `re:<regex>` (searched).
+# Protected in code: a line with Copyright, SPDX, Licensed under, the copyright sign or
+# Signed-off-by is never deleted; a file where a pattern would delete one is skipped.
+# hook: the pre-commit hook for everything but bidi/tag characters (those always block):
+# warn | strip (fix the staged files and re-stage them) | block.
+[docs]
+include = [
+    "**/*.md",
+    ".github/**/*.md",
+    "**/*.txt",
+]
+patterns = [
+    "*Generated with [Claude Code]*",
+    "*Generated with Claude Code*",
+]
+hook = "strip"
+
+# The hidden-character engine. Runs on EVERY tracked text file (code, configs, docs, licence
+# files too: removing an invisible character never changes what a licence says).
+# mode: off | report | safe. Bidi controls and stray tag characters are always reported
+# (Trojan Source), even with mode = "off", and the hooks always refuse them.
+# nbsp: report | normalise | keep. NBSP before € is correct Lithuanian/French typography,
+# so the default only reports it. In code, outside string literals, safe mode normalises it.
+# spaces: report | normalise | keep, for the narrow/figure/thin/en/em spaces.
+# bom_at_start: remove | report | keep (PowerShell scripts always keep theirs).
+# skip: generated, vendored and lock files (gitignore patterns).
+[chars]
+mode = "safe"
+nbsp = "report"
+spaces = "normalise"
+bom_at_start = "remove"
+skip = [
+    "vendor/",
+    "third_party/",
+    "node_modules/",
+    "*.min.*",
+    "*.lock",
+    "uv.lock",
+    "package-lock.json",
+]
+
+[media]
+# `scrub media [paths]` strips photo/video metadata. Images: pure Python, pixels untouched.
+# Video/audio: ffmpeg stream copy (found on PATH, else in WSL), streams verified unchanged.
+# Matched against paths relative to the repo root, case-insensitively; {a,b} alternatives.
+include = ["**/*.{jpg,jpeg,png,webp,gif,mp4,mov,m4a,mkv,webm,mp3}"]
+# privacy: drop EXIF/XMP/IPTC/comments, keep the ICC profile and the orientation.
+# full: also drop the ICC profile.
+mode = "privacy"
+# pre-commit hook for staged media (privacy mode): off | warn | strip | block.
+hook = "strip"
+# C2PA manifests and IPTC DigitalSourceType are kept. "strip" drops them in full mode only
+# and needs provenance_reason, which every report prints.
+provenance = "keep"
+# provenance_reason = "profile openly labelled as AI"
