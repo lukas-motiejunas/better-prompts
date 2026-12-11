@@ -105,10 +105,11 @@ def subprocess_runner(
 _FENCED_JSON = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.S)
 
 
-def _payload_from_cli(out: dict) -> dict:
-    """The structured result: `structured_output` if the CLI gave one, else JSON in `result`."""
+def _payload_from_cli(out: dict) -> tuple[dict, str]:
+    """The structured result and the field it came from: `structured_output` if the CLI
+    gave one, else JSON found in the `result` text."""
     if isinstance(out.get("structured_output"), dict):
-        return out["structured_output"]
+        return out["structured_output"], "structured_output"
     text = str(out.get("result") or "").strip()
     m = _FENCED_JSON.search(text)
     if m:
@@ -121,7 +122,7 @@ def _payload_from_cli(out: dict) -> dict:
             payload = json.loads(text[start : end + 1]) if start >= 0 < end else {}
         except json.JSONDecodeError:
             payload = {}
-    return payload if isinstance(payload, dict) else {}
+    return (payload if isinstance(payload, dict) else {}), "result"
 
 
 class ClaudeCliEngine:
@@ -185,6 +186,7 @@ class ClaudeCliEngine:
         if code != 0 or out.get("is_error"):
             detail = str(out.get("result") or stderr or out.get("subtype") or "").strip()[:800]
             raise EngineError(f"Claude CLI reported an error: {detail}")
+        payload, field = _payload_from_cli(out)
         stats = CallStats(
             kind=kind,
             model=model,
@@ -193,8 +195,9 @@ class ClaudeCliEngine:
             cli_duration_ms=out.get("duration_ms"),
             cost_usd=out.get("total_cost_usd"),
             usage=out.get("usage") or {},
+            payload_field=field,
         )
-        return _payload_from_cli(out), stats
+        return payload, stats
 
     def run_pass(self, req: PassRequest) -> PassResult:
         payload, stats = self._call(

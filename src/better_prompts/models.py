@@ -74,6 +74,9 @@ class CallStats:
     cli_duration_ms: int | None = None  # the CLI's own `duration_ms`
     cost_usd: float | None = None  # the CLI's `total_cost_usd`
     usage: dict = field(default_factory=dict)  # the CLI's `usage`
+    # Where the structured result was read from: "structured_output" or the "result" text
+    # fallback. Diagnostic only (not stored); it answers "did --json-schema take effect?".
+    payload_field: str = ""
 
 
 @dataclass(frozen=True)

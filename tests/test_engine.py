@@ -181,6 +181,11 @@ def test_falls_back_to_json_in_the_result_text_even_inside_a_code_fence():
     text = "```json\n" + json.dumps(OK_PAYLOAD) + "\n```"
     res = engine(Recorder(stdout=cli_json(structured=None, result=text))).run_pass(req())
     assert res.draft == "# Clean prompt"
+    assert res.stats.payload_field == "result"
+
+
+def test_records_that_the_payload_came_from_structured_output():
+    assert engine(Recorder()).run_pass(req()).stats.payload_field == "structured_output"
 
 
 @pytest.mark.parametrize(
