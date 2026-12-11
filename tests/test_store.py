@@ -1,0 +1,108 @@
+"""SQLite storage. Sources, revisions, questions and call records are append-only:
+the database itself refuses UPDATE and DELETE on them (triggers), so "the source is never
+modified" and "every revision is kept" do not depend on remembering a rule."""
+
+import sqlite3
+
+import pytest
+
+from better_prompts.models import CallStats, Question
+from better_prompts.store import Store
+
+
+@pytest.fixture
+def store(tmp_path):
+    return Store(tmp_path / "bp.sqlite3")
+
+
+def _rev(store, sid, src, draft="# d", **kw):
+    base = dict(session_id=sid, source_id=src, draft=draft, changes=["c"], guidance={"regroup": False},
+                instruction="", mode="fast", kind="pass", parent_id=None, questions=[], calls=[])
+    base.update(kw)
+    return store.add_revision(**base)
+
+
+@pytest.mark.parametrize("table", ["sources", "revisions", "questions", "calls"])
+def test_append_only_tables_refuse_update_and_delete(store, table):
+    sid = store.create_session()
+    src = store.add_source(sid, "original text")
+    rid = _rev(store, sid, src,
+               questions=[Question("Q?", ["a", "b"], "a", "low")],
+               calls=[CallStats("rewrite", "haiku", "low", 10)])
+    assert rid
+    with store._lock:  # reach under the API on purpose: this is the last line of defence
+        with pytest.raises(sqlite3.DatabaseError, match="append-only"):
+            store._db.execute(f"UPDATE {table} SET id = id")
+        with pytest.raises(sqlite3.DatabaseError, match="append-only"):
+            store._db.execute(f"DELETE FROM {table}")
+
+
+def test_identical_source_is_reused_and_a_changed_source_is_a_new_row(store):
+    sid = store.create_session()
+    a = store.add_source(sid, "text v1")
+    assert store.add_source(sid, "text v1") == a
+    b = store.add_source(sid, "text v2")
+    assert b != a
+    assert store.get_source(a)["text"] == "text v1"  # the old one is still intact
+    assert store.latest_source(sid)["text"] == "text v2"
+
+
+def test_revisions_are_numbered_per_session_and_all_kept(store):
+    s1, s2 = store.create_session(), store.create_session()
+    src1, src2 = store.add_source(s1, "x"), store.add_source(s2, "y")
+    r1 = _rev(store, s1, src1, draft="one")
+    r2 = _rev(store, s1, src1, draft="two", parent_id=r1)
+    r3 = _rev(store, s2, src2, draft="other")
+    assert [r["number"] for r in store.list_revisions(s1)] == [1, 2]
+    assert store.get_revision(r3)["number"] == 1
+    assert store.get_revision(r1)["draft"] == "one"
+    assert store.latest_revision(s1)["id"] == r2
+
+
+def test_questions_answers_and_calls_round_trip(store):
+    sid = store.create_session()
+    src = store.add_source(sid, "x")
+    rid = _rev(
+        store, sid, src,
+        questions=[Question("Who wrote the reply?", ["unknown", "Lukas"], "unknown", "low", "no name")],
+        calls=[CallStats("rewrite", "haiku", "low", 1500, 1400, 0.01, {"output_tokens": 9}),
+               CallStats("audit", "opus", "high", 2500, 2400, 0.05, {})],
+        audit={"summary": "ok", "items": []},
+    )
+    rev = store.get_revision(rid)
+    q = rev["questions"][0]
+    assert q["options"] == ["unknown", "Lukas"] and q["default"] == "unknown" and q["answer"] is None
+    store.set_answer(q["id"], "Lukas")
+    store.set_answer(q["id"], "unknown")  # answers can change; questions cannot
+    assert store.get_revision(rid)["questions"][0]["answer"] == "unknown"
+    assert [c["kind"] for c in rev["calls"]] == ["rewrite", "audit"]
+    assert rev["calls"][0]["usage"] == {"output_tokens": 9}
+    assert rev["cost_usd"] == pytest.approx(0.06)
+    assert rev["audit"] == {"summary": "ok", "items": []}
+
+
+def test_data_survives_reopening_the_file(tmp_path):
+    path = tmp_path / "bp.sqlite3"
+    s = Store(path)
+    sid = s.create_session("Title")
+    s.add_source(sid, "kept")
+    s.close()
+    again = Store(path)
+    assert again.latest_source(sid)["text"] == "kept"
+    assert again.list_sessions()[0]["title"] == "Title"
+
+
+def test_settings_have_the_approved_defaults_and_can_change(store):
+    assert store.get_settings() == {
+        "fast_model": "haiku", "fast_effort": "low",
+        "deep_model": "opus", "deep_effort": "high",
+    }
+    store.update_settings({"deep_model": "sonnet"})
+    assert store.get_settings()["deep_model"] == "sonnet"
+
+
+@pytest.mark.parametrize("bad", [{"fast_model": "--tools"}, {"fast_model": ""},
+                                 {"deep_effort": "turbo"}, {"fast_model": "a b"}, {"nope": "x"}])
+def test_settings_reject_values_that_could_become_cli_flags_or_are_invalid(store, bad):
+    with pytest.raises(ValueError):
+        store.update_settings(bad)

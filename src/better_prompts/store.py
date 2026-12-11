@@ -1,0 +1,335 @@
+"""SQLite storage for sessions, sources, revisions, questions, answers, CLI calls and settings.
+
+AXIOM: sources, revisions, questions and calls are append-only. Triggers make the
+database ABORT any UPDATE or DELETE on them, so the source is never overwritten and every
+revision is kept even if application code someday tries otherwise. Only `answers`
+(the owner may change an answer), `settings` and session titles are mutable.
+
+One connection guarded by a lock: FastAPI runs sync endpoints in a thread pool, and this
+app has one user, so a single serialized connection is the simple, correct choice.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .models import CallStats, Question
+
+APPEND_ONLY = ("sources", "revisions", "questions", "calls")
+
+DEFAULT_SETTINGS = {
+    "fast_model": "haiku",
+    "fast_effort": "low",
+    "deep_model": "opus",  # ASSUMED: opus over sonnet; Deep is opt-in, so quality wins
+    "deep_effort": "high",
+}
+# From `claude --help` (2.1.345): --effort <level> (low, medium, high, xhigh, max)
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+# A model is an alias or a full name. It must not start with "-", or it would read as a flag.
+_MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-\[\]]*$")
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS sessions (
+    id INTEGER PRIMARY KEY,
+    title TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sources (
+    id INTEGER PRIMARY KEY,
+    session_id INTEGER NOT NULL REFERENCES sessions(id),
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS revisions (
+    id INTEGER PRIMARY KEY,
+    session_id INTEGER NOT NULL REFERENCES sessions(id),
+    number INTEGER NOT NULL,
+    source_id INTEGER NOT NULL REFERENCES sources(id),
+    parent_id INTEGER REFERENCES revisions(id),
+    kind TEXT NOT NULL,              -- 'pass' | 'restore'
+    mode TEXT,                       -- 'fast' | 'deep' | NULL for restore
+    draft TEXT NOT NULL,
+    changes_json TEXT NOT NULL,
+    guidance_json TEXT NOT NULL,
+    instruction TEXT NOT NULL,
+    audit_json TEXT,                 -- Deep only
+    audit_error TEXT,                -- Deep only, when the audit call failed
+    created_at TEXT NOT NULL,
+    UNIQUE (session_id, number)
+);
+CREATE TABLE IF NOT EXISTS questions (
+    id INTEGER PRIMARY KEY,
+    revision_id INTEGER NOT NULL REFERENCES revisions(id),
+    idx INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    options_json TEXT NOT NULL,
+    default_option TEXT,
+    stakes TEXT NOT NULL,
+    why TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS answers (
+    question_id INTEGER PRIMARY KEY REFERENCES questions(id),
+    value TEXT NOT NULL,
+    answered_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS calls (
+    id INTEGER PRIMARY KEY,
+    revision_id INTEGER NOT NULL REFERENCES revisions(id),
+    kind TEXT NOT NULL,
+    model TEXT NOT NULL,
+    effort TEXT NOT NULL,
+    wall_ms INTEGER NOT NULL,
+    cli_duration_ms INTEGER,
+    cost_usd REAL,
+    usage_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class Store:
+    def __init__(self, path: str | Path):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._db = sqlite3.connect(str(path), check_same_thread=False)
+        self._db.row_factory = sqlite3.Row
+        with self._lock, self._db:
+            self._db.execute("PRAGMA foreign_keys = ON")
+            self._db.executescript(_SCHEMA)
+            for table in APPEND_ONLY:
+                for op in ("UPDATE", "DELETE"):
+                    self._db.execute(
+                        f"CREATE TRIGGER IF NOT EXISTS {table}_no_{op.lower()} BEFORE {op} ON {table} "
+                        f"BEGIN SELECT RAISE(ABORT, '{table} is append-only'); END"
+                    )
+
+    def close(self) -> None:
+        with self._lock:
+            self._db.close()
+
+    # --- sessions ---------------------------------------------------------------------
+
+    def create_session(self, title: str = "") -> int:
+        with self._lock, self._db:
+            cur = self._db.execute("INSERT INTO sessions (title, created_at) VALUES (?, ?)", (title, _now()))
+            return cur.lastrowid
+
+    def list_sessions(self) -> list[dict]:
+        """Newest first. A session without a title is named by the first line of its source."""
+        with self._lock:
+            rows = self._db.execute(
+                """SELECT s.id, s.title, s.created_at,
+                          (SELECT text FROM sources WHERE session_id = s.id ORDER BY id LIMIT 1) AS first_source,
+                          (SELECT COUNT(*) FROM revisions WHERE session_id = s.id) AS revisions
+                   FROM sessions s ORDER BY s.id DESC"""
+            ).fetchall()
+        out = []
+        for r in rows:
+            title = r["title"] or next(
+                (ln.strip() for ln in (r["first_source"] or "").splitlines() if ln.strip()), "Untitled"
+            )
+            out.append({"id": r["id"], "title": title[:60], "created_at": r["created_at"],
+                        "revisions": r["revisions"]})
+        return out
+
+    def session_exists(self, session_id: int) -> bool:
+        with self._lock:
+            return self._db.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone() is not None
+
+    def session_cost(self, session_id: int) -> float:
+        with self._lock:
+            row = self._db.execute(
+                """SELECT COALESCE(SUM(c.cost_usd), 0) FROM calls c
+                   JOIN revisions r ON r.id = c.revision_id WHERE r.session_id = ?""",
+                (session_id,),
+            ).fetchone()
+        return float(row[0])
+
+    # --- sources ----------------------------------------------------------------------
+
+    def add_source(self, session_id: int, text: str) -> int:
+        """Return the id of the latest source if `text` is identical, else append a new row."""
+        with self._lock, self._db:
+            latest = self._db.execute(
+                "SELECT id, text FROM sources WHERE session_id = ? ORDER BY id DESC LIMIT 1", (session_id,)
+            ).fetchone()
+            if latest and latest["text"] == text:
+                return latest["id"]
+            cur = self._db.execute(
+                "INSERT INTO sources (session_id, text, created_at) VALUES (?, ?, ?)",
+                (session_id, text, _now()),
+            )
+            return cur.lastrowid
+
+    def get_source(self, source_id: int) -> dict | None:
+        with self._lock:
+            r = self._db.execute("SELECT * FROM sources WHERE id = ?", (source_id,)).fetchone()
+        return dict(r) if r else None
+
+    def latest_source(self, session_id: int) -> dict | None:
+        with self._lock:
+            r = self._db.execute(
+                "SELECT * FROM sources WHERE session_id = ? ORDER BY id DESC LIMIT 1", (session_id,)
+            ).fetchone()
+        return dict(r) if r else None
+
+    # --- revisions --------------------------------------------------------------------
+
+    def add_revision(
+        self,
+        *,
+        session_id: int,
+        source_id: int,
+        draft: str,
+        changes: list[str],
+        guidance: dict,
+        instruction: str,
+        mode: str | None,
+        kind: str,
+        parent_id: int | None,
+        questions: list[Question],
+        calls: list[CallStats],
+        audit: dict | None = None,
+        audit_error: str | None = None,
+    ) -> int:
+        with self._lock, self._db:
+            number = self._db.execute(
+                "SELECT COALESCE(MAX(number), 0) + 1 FROM revisions WHERE session_id = ?", (session_id,)
+            ).fetchone()[0]
+            rid = self._db.execute(
+                """INSERT INTO revisions (session_id, number, source_id, parent_id, kind, mode, draft,
+                       changes_json, guidance_json, instruction, audit_json, audit_error, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (session_id, number, source_id, parent_id, kind, mode, draft, json.dumps(changes),
+                 json.dumps(guidance), instruction, json.dumps(audit) if audit is not None else None,
+                 audit_error, _now()),
+            ).lastrowid
+            for i, q in enumerate(questions):
+                self._db.execute(
+                    """INSERT INTO questions (revision_id, idx, text, options_json, default_option, stakes, why)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (rid, i, q.text, json.dumps(q.options), q.default, q.stakes, q.why),
+                )
+            for c in calls:
+                self._db.execute(
+                    """INSERT INTO calls (revision_id, kind, model, effort, wall_ms, cli_duration_ms,
+                           cost_usd, usage_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (rid, c.kind, c.model, c.effort, c.wall_ms, c.cli_duration_ms, c.cost_usd,
+                     json.dumps(c.usage)),
+                )
+            return rid
+
+    def list_revisions(self, session_id: int) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute(
+                """SELECT r.id, r.number, r.kind, r.mode, r.parent_id, r.created_at, r.instruction,
+                          (SELECT SUM(cost_usd) FROM calls WHERE revision_id = r.id) AS cost_usd
+                   FROM revisions r WHERE r.session_id = ? ORDER BY r.number""",
+                (session_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def latest_revision(self, session_id: int) -> dict | None:
+        with self._lock:
+            r = self._db.execute(
+                "SELECT id FROM revisions WHERE session_id = ? ORDER BY number DESC LIMIT 1", (session_id,)
+            ).fetchone()
+        return self.get_revision(r["id"]) if r else None
+
+    def get_revision(self, revision_id: int) -> dict | None:
+        with self._lock:
+            r = self._db.execute("SELECT * FROM revisions WHERE id = ?", (revision_id,)).fetchone()
+            if not r:
+                return None
+            qs = self._db.execute(
+                """SELECT q.*, a.value AS answer FROM questions q
+                   LEFT JOIN answers a ON a.question_id = q.id
+                   WHERE q.revision_id = ? ORDER BY q.idx""",
+                (revision_id,),
+            ).fetchall()
+            calls = self._db.execute(
+                "SELECT * FROM calls WHERE revision_id = ? ORDER BY id", (revision_id,)
+            ).fetchall()
+        rev = dict(r)
+        rev["changes"] = json.loads(rev.pop("changes_json"))
+        rev["guidance"] = json.loads(rev.pop("guidance_json"))
+        audit_json = rev.pop("audit_json")
+        rev["audit"] = json.loads(audit_json) if audit_json else None
+        rev["questions"] = [
+            {"id": q["id"], "text": q["text"], "options": json.loads(q["options_json"]),
+             "default": q["default_option"], "stakes": q["stakes"], "why": q["why"], "answer": q["answer"]}
+            for q in qs
+        ]
+        rev["calls"] = [
+            {k: c[k] for k in ("kind", "model", "effort", "wall_ms", "cli_duration_ms", "cost_usd")}
+            | {"usage": json.loads(c["usage_json"])}
+            for c in calls
+        ]
+        costs = [c["cost_usd"] for c in rev["calls"] if c["cost_usd"] is not None]
+        rev["cost_usd"] = sum(costs) if costs else None
+        return rev
+
+    # --- answers ----------------------------------------------------------------------
+
+    def set_answer(self, question_id: int, value: str) -> None:
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT OR REPLACE INTO answers (question_id, value, answered_at) VALUES (?, ?, ?)",
+                (question_id, value, _now()),
+            )
+
+    def question_ids_of(self, revision_id: int) -> set[int]:
+        with self._lock:
+            rows = self._db.execute("SELECT id FROM questions WHERE revision_id = ?", (revision_id,)).fetchall()
+        return {r["id"] for r in rows}
+
+    def answered_questions(self, session_id: int) -> list[tuple[str, str]]:
+        """(question text, answer) for the whole session, oldest first, latest answer per text."""
+        with self._lock:
+            rows = self._db.execute(
+                """SELECT q.text, a.value FROM answers a
+                   JOIN questions q ON q.id = a.question_id
+                   JOIN revisions r ON r.id = q.revision_id
+                   WHERE r.session_id = ? ORDER BY r.number, q.idx""",
+                (session_id,),
+            ).fetchall()
+        latest: dict[str, str] = {}
+        for r in rows:
+            latest.pop(r["text"], None)
+            latest[r["text"]] = r["value"]
+        return list(latest.items())
+
+    # --- settings ---------------------------------------------------------------------
+
+    def get_settings(self) -> dict:
+        with self._lock:
+            rows = self._db.execute("SELECT key, value FROM settings").fetchall()
+        return DEFAULT_SETTINGS | {r["key"]: r["value"] for r in rows if r["key"] in DEFAULT_SETTINGS}
+
+    def update_settings(self, changes: dict) -> dict:
+        for key, value in changes.items():
+            if key not in DEFAULT_SETTINGS:
+                raise ValueError(f"unknown setting {key!r}")
+            value = str(value).strip()
+            if key.endswith("_model") and not _MODEL.match(value):
+                raise ValueError(f"{key}: not a model name: {value!r}")
+            if key.endswith("_effort") and value not in EFFORTS:
+                raise ValueError(f"{key}: effort must be one of {', '.join(EFFORTS)}")
+        with self._lock, self._db:
+            for key, value in changes.items():
+                self._db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                                 (key, str(value).strip()))
+        return self.get_settings()
