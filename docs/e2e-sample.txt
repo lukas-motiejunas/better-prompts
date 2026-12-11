@@ -1,0 +1,10 @@
+ok so me and Rūta talked abotu the onboarding video thing again. Lukas said "we need the video under 90 seconds or nobody watches it" and i agree mostly, but Rūta thinks the intro has to stay. also the script must mention the free tier, thats a hard requirment from marketing.
+
+Rūta: honestly the voiceover sounds robotic, can we re-record it?? also dont forget subtitles for the Lithuanian version.
+> I'm fine with that, but only if it ships before the 15th — the reply under it had no name on it, someone just wrote "I'm fine with that, but only if it ships before the 15th"
+
+Lukas (again) said "we need the video under 90 seconds or nobody watches it". Code for the thumbnail export we use:
+```
+ffmpeg -i intro.mp4 -ss 00:00:03 -vframes 1 thumb.png
+```
+dont change the ffmpeg line. and somebody (?) wanted a dark-mode version of the end card, not sure who.
