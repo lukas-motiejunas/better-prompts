@@ -205,7 +205,8 @@ def create_app(*, store: Store, engine: Engine) -> FastAPI:
     @app.post("/api/rewrites/{rw_id}/apply", status_code=201)
     def apply(rw_id: int, body: dict = Body(...)):
         accepted = body.get("accepted")
-        if not isinstance(accepted, list) or not all(type(i) is int for i in accepted)  # bool is an int subclass; refuse it:
+        # `type(i) is int`, not isinstance: a bool is an int subclass, and True is no hunk number.
+        if not isinstance(accepted, list) or not all(type(i) is int for i in accepted):
             raise HTTPException(400, "`accepted` must be a list of hunk numbers")
         try:
             return revision_payload(apply_rewrite(store, rw_id, accepted=accepted))
