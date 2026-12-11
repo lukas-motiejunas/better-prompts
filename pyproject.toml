@@ -17,6 +17,7 @@ better-prompts = "better_prompts.cli:main"
 [dependency-groups]
 dev = [
     "httpx2>=2.18.1",
+    "playwright>=1.66.0",
     "pytest>=8",
 ]
 
@@ -30,3 +31,4 @@ packages = ["src/better_prompts"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+markers = ["browser: drives the real page in headless Edge (deselect with -m 'not browser')"]

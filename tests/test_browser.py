@@ -1,0 +1,115 @@
+"""The whole loop through the real page in headless Edge (FakeEngine, no CLI, no cost).
+
+Proves what the API tests cannot: that the page's JS turns clicks into the right requests:
+the question flow works inside the app (default pre-selected, answer picked by clicking,
+fed to the next pass), and Diff, Raw, revisions, restore, export and Deep audit work.
+
+Uses the installed Microsoft Edge through Playwright's `channel="msedge"` (nothing is
+downloaded), always headless. Skipped when Edge or Playwright is missing.
+"""
+
+import socket
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+sync_api = pytest.importorskip("playwright.sync_api")
+EDGE = Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe")
+pytestmark = [pytest.mark.browser, pytest.mark.skipif(not EDGE.exists(), reason="needs Microsoft Edge")]
+
+SOURCE = 'teh reply from somebody. Lukas said "ship it"'
+
+
+@pytest.fixture
+def server(tmp_path):
+    import uvicorn
+
+    from better_prompts.app import create_app
+    from better_prompts.engine import FakeEngine
+    from better_prompts.store import Store
+
+    fake = FakeEngine()
+    app = create_app(store=Store(tmp_path / "bp.sqlite3"), engine=fake)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    srv = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=srv.run, daemon=True)
+    thread.start()
+    deadline = time.time() + 10
+    while not srv.started and time.time() < deadline:
+        time.sleep(0.05)
+    yield f"http://127.0.0.1:{port}", fake
+    srv.should_exit = True
+    thread.join(5)
+
+
+def test_the_whole_loop_in_a_real_browser(server, tmp_path):
+    url, fake = server
+    expect = sync_api.expect
+    with sync_api.sync_playwright() as p:
+        browser = p.chromium.launch(channel="msedge", headless=True)
+        page = browser.new_page(viewport={"width": 1280, "height": 900}, accept_downloads=True)
+        errors = []
+        page.on("console", lambda m: m.type == "error" and errors.append(m.text))
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.on("response", lambda r: r.status >= 400 and errors.append(f"{r.status} {r.url}"))
+        page.goto(url + "/")
+
+        # 1. paste + guide + pass
+        page.fill("#source", SOURCE)
+        page.check('input[name="regroup"]')
+        expect(page.locator('input[name="spelling_only"]')).not_to_be_checked()  # mutually exclusive
+        page.click("#send")
+        expect(page.locator("#revisions option")).to_have_count(1)
+        expect(page.locator("#rendered h1")).to_have_text("Clean prompt")
+        assert fake.calls[0].guidance.regroup is True
+
+        # 2. the question, with its low-stakes default pre-selected, answered in the page
+        q = page.locator("#questions fieldset.q")
+        expect(q.locator("legend")).to_contain_text("Who wrote the reply?")
+        expect(q.locator('input[value="unknown"]')).to_be_checked()
+        q.locator('input[value="Lukas"]').check()
+        page.fill("#chat", "move it up")
+        page.click("#send")
+        expect(page.locator("#revisions option")).to_have_count(2)
+        expect(page.locator("#rendered")).to_contain_text("Who wrote the reply?: Lukas")
+        expect(page.locator("#rendered")).to_contain_text("move it up")
+        expect(page.locator("#q-count")).to_have_text("0")
+        assert [(a.question, a.answer) for a in fake.calls[-1].answers] == [("Who wrote the reply?", "Lukas")]
+        expect(page.locator("#chat")).to_have_value("")
+
+        # 3. preview modes
+        page.click('[data-tab="diff"]')
+        expect(page.locator("#diff ins").first).to_be_visible()
+        expect(page.locator("#diff del").first).to_contain_text("teh")
+        page.click('[data-tab="raw"]')
+        expect(page.locator("#raw")).to_contain_text("# Clean prompt")
+
+        # 4. revisions: view r1, restore it as r3
+        page.locator("#revisions").select_option(label="r1 · fast")
+        expect(page.locator("#raw")).not_to_contain_text("move it up")
+        page.click("#restore")
+        expect(page.locator("#revisions option")).to_have_count(3)
+        expect(page.locator("#restore")).to_be_hidden()  # r3 is the latest
+
+        # 5. export downloads exactly the shown draft
+        with page.expect_download() as dl:
+            page.click("#export")
+        exported = Path(dl.value.path()).read_text(encoding="utf-8")
+        assert exported == page.locator("#raw").inner_text()
+        assert dl.value.suggested_filename.endswith("-r3.md")
+
+        # 6. Deep audit adds the faithfulness table
+        page.click("#deep")
+        expect(page.locator("#revisions option")).to_have_count(4)
+        page.click('[data-tab="audit"]')
+        expect(page.locator("#audit .status").first).to_have_text("kept")
+        expect(page.locator("#audit")).to_contain_text('"ship it"')
+
+        # the source pane still holds the original text
+        expect(page.locator("#source")).to_have_value(SOURCE)
+        browser.close()
+    assert errors == []
