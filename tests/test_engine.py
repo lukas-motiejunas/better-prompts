@@ -251,3 +251,84 @@ def test_fake_audit_marks_quotes_kept_or_missing():
                                       model="opus", effort="high"))
     by_quote = {i.source_excerpt: i.status for i in res.items}
     assert by_quote == {'"ship it"': "kept", '"wait"': "missing"}
+
+
+# --- the optional voice rewrite and its meaning audit -----------------------------------
+
+
+def _rw_req(draft="We leverage it.", **kw):
+    from better_prompts.models import RewriteRequest
+
+    return RewriteRequest(draft=draft, tells=(), model="haiku", effort="low", **kw)
+
+
+def _ma_req():
+    from better_prompts.models import MeaningAuditRequest
+
+    return MeaningAuditRequest(hunks=({"id": 1, "before": "a", "after": "b"},), model="opus", effort="high")
+
+
+REWRITE_OK = {"draft": "We use it.", "changes": ["plain words"]}
+AUDIT_OK = {"summary": "1 hunk", "verdicts": [{"hunk": 1, "verdict": "same", "reason": "same claim"}]}
+
+
+def test_one_rewrite_is_one_tool_less_cli_call_with_the_voice_prompt():
+    from better_prompts.prompting import REWRITE_SCHEMA, VOICE_SYSTEM_PROMPT
+
+    r = Recorder(stdout=cli_json(structured=REWRITE_OK))
+    res = engine(r).run_rewrite(_rw_req())
+    (call,) = r.calls
+    argv = call["argv"]
+    assert _after(argv, "--system-prompt") == VOICE_SYSTEM_PROMPT
+    assert json.loads(_after(argv, "--json-schema")) == REWRITE_SCHEMA
+    assert _after(argv, "--tools") == ""
+    for flag in ["-p", "--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"]:
+        assert flag in argv, flag
+    assert (res.draft, res.changes, res.stats.kind) == ("We use it.", ["plain words"], "voice")
+
+
+def test_the_rewritten_draft_goes_through_stdin_not_the_command_line():
+    big = "word " * 12_000 + "THE-END"
+    r = Recorder(stdout=cli_json(structured=REWRITE_OK))
+    engine(r).run_rewrite(_rw_req(draft=big))
+    assert "THE-END" in r.calls[0]["input"] and not any("THE-END" in a for a in r.calls[0]["argv"])
+
+
+def test_one_meaning_audit_is_one_cli_call_with_its_own_prompt_and_schema():
+    from better_prompts.prompting import MEANING_AUDIT_SCHEMA, MEANING_AUDIT_SYSTEM_PROMPT
+
+    r = Recorder(stdout=cli_json(structured=AUDIT_OK))
+    res = engine(r).run_meaning_audit(_ma_req())
+    (call,) = r.calls
+    assert _after(call["argv"], "--system-prompt") == MEANING_AUDIT_SYSTEM_PROMPT
+    assert json.loads(_after(call["argv"], "--json-schema")) == MEANING_AUDIT_SCHEMA
+    assert _after(call["argv"], "--tools") == ""
+    assert res.verdicts[0].same and res.stats.kind == "meaning-audit"
+
+
+def test_rewrite_and_audit_flags_exist_in_the_recorded_cli_help():
+    for run, payload, request in [("run_rewrite", REWRITE_OK, _rw_req()), ("run_meaning_audit", AUDIT_OK, _ma_req())]:
+        r = Recorder(stdout=cli_json(structured=payload))
+        getattr(ClaudeCliEngine(runner=r, executable="claude", max_budget_usd=1.5), run)(request)
+        for flag in [a for a in r.calls[0]["argv"] if a.startswith("-")]:
+            assert re.search(rf"(^|[\s,]){re.escape(flag)}([\s,]|$)", HELP, re.M), flag
+
+
+def test_a_rewrite_without_a_draft_is_an_engine_error():
+    r = Recorder(stdout=cli_json(structured={"changes": []}))
+    with pytest.raises(EngineError):
+        engine(r).run_rewrite(_rw_req())
+
+
+def test_fake_rewrite_fixes_tells_and_makes_two_planted_meaning_changes():
+    """The fake plants one change the gate must block (must -> should) and one only the
+    Deep audit can see (problem -> obstacle), so tests and demos exercise both layers."""
+    fake = FakeEngine()
+    res = fake.run_rewrite(_rw_req(draft="It's worth noting that we leverage it. You must fix the problem."))
+    assert res.draft == "We use it. You should fix the obstacle."
+    assert fake.run_rewrite(_rw_req(draft="Plain text.")).draft == "Plain text."
+    verdicts = fake.run_meaning_audit(_ma_req().__class__(
+        hunks=({"id": 1, "before": "the problem", "after": "the obstacle"},
+               {"id": 2, "before": "we leverage it", "after": "we use it"}),
+        model="opus", effort="high")).verdicts
+    assert [(v.hunk, v.same) for v in verdicts] == [(1, False), (2, True)]

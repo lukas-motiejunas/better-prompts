@@ -120,3 +120,47 @@ class AuditResult:
     items: list[AuditItem]
     summary: str
     stats: CallStats
+
+
+# --- the optional voice rewrite ---------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RewriteRequest:
+    """Rewrite `draft` for clarity and voice, fixing the flagged `tells` (Tell.to_dict())."""
+
+    draft: str
+    tells: tuple[dict, ...]
+    model: str
+    effort: str
+    instruction: str = ""  # the chat bar message, if any
+
+
+@dataclass(frozen=True)
+class RewriteResult:
+    draft: str
+    changes: list[str]
+    stats: CallStats
+
+
+@dataclass(frozen=True)
+class MeaningAuditRequest:
+    """Judge each hunk ({"id", "before", "after"}): does AFTER say what BEFORE says?"""
+
+    hunks: tuple[dict, ...]
+    model: str
+    effort: str
+
+
+@dataclass(frozen=True)
+class MeaningVerdict:
+    hunk: int
+    same: bool
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class MeaningAuditResult:
+    verdicts: list[MeaningVerdict]
+    summary: str
+    stats: CallStats

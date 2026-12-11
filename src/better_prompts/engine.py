@@ -35,19 +35,32 @@ from .models import (
     AuditResult,
     CallStats,
     EngineError,
+    MeaningAuditRequest,
+    MeaningAuditResult,
+    MeaningVerdict,
     PassRequest,
     PassResult,
     Question,
+    RewriteRequest,
+    RewriteResult,
 )
 from .prompting import (
     AUDIT_SCHEMA,
     AUDIT_SYSTEM_PROMPT,
+    MEANING_AUDIT_SCHEMA,
+    MEANING_AUDIT_SYSTEM_PROMPT,
     PASS_SCHEMA,
     PASS_SYSTEM_PROMPT,
+    REWRITE_SCHEMA,
+    VOICE_SYSTEM_PROMPT,
     build_audit_prompt,
+    build_meaning_audit_prompt,
     build_pass_prompt,
+    build_rewrite_prompt,
     parse_audit_payload,
+    parse_meaning_audit_payload,
     parse_pass_payload,
+    parse_rewrite_payload,
 )
 
 
@@ -55,6 +68,11 @@ class Engine(Protocol):
     def run_pass(self, req: PassRequest) -> PassResult: ...
 
     def run_audit(self, req: AuditRequest) -> AuditResult: ...
+
+    # The optional voice rewrite (on request only): one call each.
+    def run_rewrite(self, req: RewriteRequest) -> RewriteResult: ...
+
+    def run_meaning_audit(self, req: MeaningAuditRequest) -> MeaningAuditResult: ...
 
 
 # A runner executes argv with `input` on stdin in `cwd` with `env`, returning
@@ -215,13 +233,40 @@ class ClaudeCliEngine:
         items, summary = parse_audit_payload(payload)
         return AuditResult(items=items, summary=summary, stats=stats)
 
+    def run_rewrite(self, req: RewriteRequest) -> RewriteResult:
+        payload, stats = self._call(
+            kind="voice", model=req.model, effort=req.effort,
+            system_prompt=VOICE_SYSTEM_PROMPT, schema=REWRITE_SCHEMA, prompt=build_rewrite_prompt(req),
+        )
+        draft, changes = parse_rewrite_payload(payload)
+        return RewriteResult(draft=draft, changes=changes, stats=stats)
+
+    def run_meaning_audit(self, req: MeaningAuditRequest) -> MeaningAuditResult:
+        payload, stats = self._call(
+            kind="meaning-audit", model=req.model, effort=req.effort,
+            system_prompt=MEANING_AUDIT_SYSTEM_PROMPT, schema=MEANING_AUDIT_SCHEMA,
+            prompt=build_meaning_audit_prompt(req),
+        )
+        verdicts, summary = parse_meaning_audit_payload(payload)
+        return MeaningAuditResult(verdicts=verdicts, summary=summary, stats=stats)
+
 
 class FakeEngine:
     """Deterministic stand-in used by every test and by `serve --fake` (demos, screenshots).
 
     Behaviour: fixes a few typos, asks "Who wrote the reply?" until it is answered, echoes
     the instruction and answers into the draft, and audits quotes by exact substring match.
+
+    Voice rewrite: drops "it's worth noting (that)" and "broadly speaking", swaps corporate
+    words for plain ones, and PLANTS two meaning changes on purpose: "must" -> "should" (the
+    deterministic gate must block it) and "problem" -> "obstacle" (only the meaning audit
+    sees it; the fake audit marks any hunk that gains "obstacle" as changed).
     """
+
+    PLAIN = {"leverage": "use", "leverages": "uses", "leveraged": "used", "leveraging": "using",
+             "robust": "solid", "seamless": "smooth", "comprehensive": "full", "synergy": "teamwork",
+             "must": "should", "problem": "obstacle"}
+    _LEAD_FILLER = re.compile(r"\b(?:it['’]s|it is) worth noting(?: that)?,?\s+(\w)|\bbroadly speaking,?\s+(\w)", re.I)
 
     QUESTION = Question(
         text="Who wrote the reply?",
@@ -263,3 +308,21 @@ class FakeEngine:
         missing = sum(i.status == "missing" for i in items)
         return AuditResult(items=items, summary=f"{len(items)} quotes, {missing} missing (fake engine)",
                            stats=self._stats("audit", req.model, req.effort))
+
+    def run_rewrite(self, req: RewriteRequest) -> RewriteResult:
+        self.calls.append(req)
+        text = self._LEAD_FILLER.sub(lambda m: (m.group(1) or m.group(2)).upper(), req.draft)
+        text = re.sub(r"\b\w+\b", lambda m: self.PLAIN.get(m.group(0), m.group(0)), text)
+        changes = ["plain words for corporate words; filler removed (fake engine)"] if text != req.draft else []
+        return RewriteResult(draft=text, changes=changes, stats=self._stats("voice", req.model, req.effort))
+
+    def run_meaning_audit(self, req: MeaningAuditRequest) -> MeaningAuditResult:
+        self.calls.append(req)
+        verdicts = []
+        for h in req.hunks:
+            drift = "obstacle" in h["after"] and "obstacle" not in h["before"]
+            verdicts.append(MeaningVerdict(hunk=h["id"], same=not drift,
+                                           reason="'problem' became 'obstacle': a different sense (fake engine)"
+                                           if drift else "same claim (fake engine)"))
+        return MeaningAuditResult(verdicts=verdicts, summary=f"{len(verdicts)} hunks judged (fake engine)",
+                                  stats=self._stats("meaning-audit", req.model, req.effort))
