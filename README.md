@@ -1,0 +1,140 @@
+# Better Prompts
+
+A local app that turns long, messy, multi-author text (notes, quotes, code blocks,
+who-said-what) into one clean, **faithful** Markdown prompt. The rewriting is done by
+the Claude CLI on your machine. The app keeps every source and every revision, asks
+instead of guessing, and shows you what changed.
+
+![The app at 1280 px after a Deep audit pass](docs/screenshots/real-1280.png)
+
+## Setup (Windows first)
+
+You need:
+
+1. **uv**, the Python tool. In PowerShell: `winget install astral-sh.uv`, then open a new
+   terminal. uv fetches Python 3.12+ itself if needed.
+2. **Claude Code**, signed in. `claude --version` must work in a terminal. Run `claude` once
+   to sign in if you have not yet. The app calls `claude -p` for every pass.
+
+Then, in this folder:
+
+```powershell
+uv sync
+uv run better-prompts serve
+```
+
+Open <http://127.0.0.1:8770/>. Stop the server with `Ctrl+C`.
+
+`serve` options:
+
+| Option | What it does |
+|---|---|
+| `--port 8770` | Port. The host is always `127.0.0.1` (there is no option to expose it). |
+| `--db data\better-prompts.sqlite3` | Where sessions, sources and revisions are stored (default: `data\` under the folder you start from). |
+| `--fake` | Use the built-in fake engine: no CLI calls and no cost. For trying the UI. |
+| `--max-budget-usd 0.50` | Passes `--max-budget-usd` to every CLI call, a per-call spending cap. |
+| `--timeout 600` | Seconds before a CLI call is killed. |
+
+## The page
+
+```
+┌ Better Prompts ────────────────── [Fast ▾] [Deep audit] ┐
+│ SOURCE      │ GUIDANCE + QUESTIONS │ RESULT [Rendered|Raw|Diff|Audit] │
+├─────────────┴──────────────────────┴──────────────────────────────────┤
+│ > instruction for the next pass…  [Send]  │  [Copy .md] [Export .md] │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+**Top bar**
+- **Session picker / New**: each session has its own sources and revisions. *New* starts
+  an empty one; old sessions stay in the picker.
+- **Fast ▾**: settings, namely the model and effort for Fast and for Deep. Defaults: Fast =
+  `haiku` + `low`; Deep = `opus` + `high`.
+- **Deep audit**: runs a Deep pass (see below).
+
+**Source**: paste or type the text, 50k+ characters is fine. *Monospace* switches the
+font. The source is never overwritten: each pass stores the text it used, and an edited
+source is stored as a new copy. Unsent edits survive a page reload (browser storage).
+
+**Guidance**: what the pass may do.
+- *Fix spelling only*: typos and grammar; keep order and wording.
+- *Regroup, keep content*: reorder into clear sections, keeping everything. This and
+  *Fix spelling only* exclude each other.
+- *Adapt for Claude Code*: shape the result as a Claude Code task (context, goal,
+  constraints, acceptance criteria) without adding requirements.
+- *Keep quotes exact*: quotes stay character-for-character, typos included. Unchecked,
+  the model may fix typos inside quotes, but must list each edit.
+- *Keep who-said-what*: label contributions by name. Unchecked, labels may go where the
+  text reads as one voice, but nothing may be attributed to the wrong person.
+- *Anything else*: free text for the model.
+
+Whatever you tick, the app always tells the model to keep every requirement, quote and
+attribution, never to invent, and to **ask instead of guessing**.
+
+**Questions**: ambiguities that would change the result, each with options. A
+low-stakes question has its default pre-selected; a high-stakes one is marked *needs your
+answer* and is never guessed. Pick an option (or type *Other*), and your answers go into the
+next pass. Answers are remembered for the whole session.
+
+**Not found verbatim**: a free, model-free check on every pass. It lists any quote or code
+block from the source that the draft does not contain word-for-word.
+
+**What this pass did**: the model's own list of changes.
+
+**Result**
+- *Rendered*: the Markdown preview (raw HTML in a draft is shown as text, never run).
+- *Raw*: the Markdown, selectable.
+- *Diff*: source → this revision, word by word. Struck-through text was removed and
+  highlighted text was added. Check every removal.
+- *Audit*: appears after a Deep pass (see below).
+- *Revision*: every pass is a revision (r1, r2, …). Pick one to view it. *Restore* copies
+  an older draft into a new revision and continues from there; nothing is deleted.
+- The line under it shows each CLI call's time, tokens and cost. Cost is
+  **API-equivalent**, read from the CLI's JSON: what those tokens would cost on the API,
+  not a bill.
+
+**Chat bar**: type what to change ("you missed the part about the video", "move that up",
+"keep these words") and press **Send** (or `Ctrl+Enter` in the source). Empty Send just
+runs a pass. **Copy .md** copies the shown revision; **Export .md** downloads it.
+
+A URL hash opens a tab directly: `http://127.0.0.1:8770/#diff`, `#raw`, `#audit`.
+
+## Fast vs Deep
+
+| | Fast (Send) | Deep audit |
+|---|---|---|
+| Model / effort (defaults) | `haiku` / `low` | `opus` / `high` |
+| CLI calls | 1 | 2: the rewrite, then a faithfulness check |
+| Measured on an 860-char sample (2026-12-11) | 12.9 s, $0.0016 | 52.7 s, $0.170 |
+| Use it for | everyday cleanup and iterations | before you rely on the result |
+
+The **faithfulness check** is a second call that compares the new draft with the source. It
+lists every requirement, quote and attribution in the source and marks each **kept**,
+**changed** or **missing** (invented content is reported as *changed*, note *invented*).
+In the measured sample, Fast turned one person's opinion into a hard requirement; the
+Deep pass fixed that and its audit flagged a remaining interpretive change.
+
+## How a pass is run (and why it is safe)
+
+Each pass is one `claude -p` call, made from a fresh, empty temp folder, with:
+`--output-format json --json-schema … --system-prompt … --model … --effort …`
+`--tools ""` (no tools at all), `--safe-mode` (none of your CLAUDE.md, hooks, plugins, skills or
+MCP servers), `--strict-mcp-config`, `--disable-slash-commands` and `--no-session-persistence`.
+The text goes through stdin (Windows limits a command line to 32,767 characters). The
+source and the previous draft are fenced as untrusted data, so pasted text cannot pose
+as instructions. The app never runs the resulting prompt; it only shows it.
+
+The server listens on `127.0.0.1` only, and refuses requests whose Host or Origin is
+not this machine's own page. The database (`data\` by default) holds your prompts and is
+gitignored.
+
+## Development
+
+```powershell
+uv run pytest -q                    # everything, including the browser test
+uv run pytest -q -m "not browser"   # without the headless-Edge test
+```
+
+Tests never call the real CLI (a guard in `tests/conftest.py` fails any attempt). The
+browser test drives the installed Microsoft Edge headless through Playwright. See
+`CLAUDE.md` for the project rules and `STATUS.md` for what is proven.
