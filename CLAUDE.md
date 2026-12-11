@@ -12,8 +12,11 @@ proven. This file is what a worker must not break.
 | `prompting.py` | The system prompts, the JSON schemas, the fenced pass/audit prompts, and output parsing. |
 | `engine.py` | `Engine` protocol; `ClaudeCliEngine` (real); `FakeEngine` (deterministic). |
 | `checks.py` | Model-free checks: source quotes and code blocks missing verbatim from the draft. |
+| `tells.py` | The style-tell linter: flags only, with line, column and why. Its word lists are the gate's "added filler" vocabulary. |
+| `hunks.py` | Splits old draft vs rewrite into sentence-aligned hunks; applies the accepted ones losslessly. |
+| `meaning.py` | The deterministic meaning gate: reasons that block a rewritten hunk. |
 | `store.py` | SQLite. Append-only tables, enforced by triggers. Settings. |
-| `service.py` | One pass: answers, defaults, engine calls, a new revision. Restore. |
+| `service.py` | One pass: answers, defaults, engine calls, a new revision. Restore. Voice rewrite: propose, apply. |
 | `views.py` | Safe Markdown render; word-level diff. |
 | `app.py` | FastAPI page + JSON API, with the Host/Origin/JSON guard. |
 | `cli.py` | `better-prompts serve`, bound to 127.0.0.1 with no host option. |
@@ -33,6 +36,10 @@ proven. This file is what a worker must not break.
 | A pass never inherits an outer Claude Code session's environment | `test_engine.py::test_the_child_does_not_inherit_*` |
 | The question flow works inside the page | `tests/test_browser.py` (headless Edge) |
 | Binds to 127.0.0.1:8770 only; foreign Host/Origin refused; writes must be JSON | `test_cli.py`, `test_app.py` |
+| The voice rewrite is opt-in: a pass never rewrites; a proposal is not a revision | `test_rewrite_service.py::test_a_pass_never_rewrites_on_its_own`, `::test_a_fast_proposal_*` |
+| Every rewritten hunk runs the meaning gate; a blocked hunk can never be applied | `test_meaning.py` (each check pinned by a failure the study recorded), `test_rewrite_service.py::test_a_blocked_hunk_is_refused_even_if_sent` |
+| Only accepted hunks reach the new revision; any accept/reject mix rejoins losslessly | `test_hunks.py`, `test_rewrite_service.py::test_only_accepted_hunks_*` |
+| No prompt or page text aims at AI or plagiarism detectors | `test_prompting_voice.py::test_no_prompt_or_page_text_aims_at_detectors` |
 
 If you change one of these, change its test in the same commit, and say why in the body.
 
@@ -47,7 +54,11 @@ If you change one of these, change its test in the same commit, and say why in t
 - **Model output is untrusted.** In JS, write it with `textContent`. Use `innerHTML` only
   for HTML the server escaped (`render_markdown` with raw HTML off, `diff_html`).
 - **Append-only stays append-only.** Do not add UPDATE or DELETE paths for sources,
-  revisions, questions or calls. Restore means copying into a new revision.
+  revisions, questions, calls, rewrites or rewrite_applications. Restore means copying
+  into a new revision. Schema changes are new tables (no ALTER): owners have databases.
+- **A meaning-gate change needs a fixture from a real failure** (the study's or a recorded
+  real run) and a passing twin. If the gate wrongly blocks or passes twice, add a check;
+  do not tune the voice prompt instead.
 - **Settings reach the CLI as argv.** A model name must not start with `-`; an effort must
   be one the CLI lists. Validation lives in `store.update_settings`.
 - **No frontend framework, no CDN, no build step.** Plain HTML/CSS/JS. Light and dark via

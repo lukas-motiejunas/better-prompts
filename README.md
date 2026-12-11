@@ -39,7 +39,8 @@ Open <http://127.0.0.1:8770/>. Stop the server with `Ctrl+C`.
 
 ```
 ┌ Better Prompts ────────────────── [Fast ▾] [Deep audit] ┐
-│ SOURCE      │ GUIDANCE + QUESTIONS │ RESULT [Rendered|Raw|Diff|Audit] │
+│ SOURCE      │ GUIDANCE + QUESTIONS │ RESULT [Rendered|Raw|Diff|Audit|Rewrite] │
+│             │                      │ Style tells · [Rewrite for voice]        │
 ├─────────────┴──────────────────────┴──────────────────────────────────┤
 │ > instruction for the next pass…  [Send]  │  [Copy .md] [Export .md] │
 └──────────────────────────────────────────────────────────────────────┘
@@ -87,6 +88,7 @@ block from the source that the draft does not contain word-for-word.
 - *Diff*: source → this revision, word by word. Struck-through text was removed and
   highlighted text was added. Check every removal.
 - *Audit*: appears after a Deep pass (see below).
+- *Rewrite*: appears after a *Rewrite for voice* (see below).
 - *Revision*: every pass is a revision (r1, r2, …). Pick one to view it. *Restore* copies
   an older draft into a new revision and continues from there; nothing is deleted.
 - The line under it shows each CLI call's time, tokens and cost. Cost is
@@ -97,7 +99,45 @@ block from the source that the draft does not contain word-for-word.
 "keep these words") and press **Send** (or `Ctrl+Enter` in the source). Empty Send just
 runs a pass. **Copy .md** copies the shown revision; **Export .md** downloads it.
 
-A URL hash opens a tab directly: `http://127.0.0.1:8770/#diff`, `#raw`, `#audit`.
+A URL hash opens a tab directly: `http://127.0.0.1:8770/#diff`, `#raw`, `#audit`, `#rewrite`.
+
+## Style tells and Rewrite for voice (optional)
+
+**Style tells** is a list in the Result panel. It flags writing tells in the shown revision,
+each with its line, column and a one-line reason: stacked dashes, "not X but Y", groups of
+three, filler ("it's worth noting"), hedges ("broadly speaking", "on the whole"), corporate
+words (leverage, robust, seamless, synergy, comprehensive) and a closing recap. It is
+computed on your machine, costs nothing and **changes nothing**. Code and quotes are never
+flagged: they are someone's exact words.
+
+**Rewrite for voice** runs only when you press it, on the latest revision. One CLI call asks
+Claude for a clearer version in your voice that fixes the flagged tells and keeps the meaning.
+Add a *voice note* if you like ("first person, British spelling"). Tick *Deep check* to add a
+second call in which Claude judges every change for meaning.
+
+The answer is **not** applied. The *Rewrite* tab splits it into hunks (a sentence, or a few
+sentences that were split or merged), each with its diff. Every hunk runs through a
+**meaning check** first. A hunk is **blocked** (red, with the reason, no Accept box) if it
+changes:
+
+- a number, amount or date;
+- a quote, code, citation, link or placeholder (`{name}`, `[TODO]`);
+- a negation (not, no, never, without);
+- how sure or binding a claim is (must, may, should, always, will, suggests, shows);
+- a cause, contrast or condition link (because, so, but, although, while, if, unless);
+- who does what (the people named, who leads each sentence, or a new passive that hides who acts);
+- or if it **adds** filler, a hedge or a corporate word.
+
+With *Deep check*, a hunk is also blocked when Claude's judge says its meaning changed.
+
+Tick **Accept** on the hunks you want (nothing is accepted until you tick it), then press
+**Apply accepted**. Only those hunks go into a new revision (labelled *voice*); rejected and
+blocked hunks keep the old text. Open questions stay open. The proposal stays visible on the
+revision it rewrote. Measured on one 730-character sample (2026-12-11, three Deep runs with
+`opus`/`high`): 18.7 to 23.1 s and $0.069 to $0.077 API-equivalent each; applying makes no CLI call.
+
+This is a clarity and voice tool. It is **not** aimed at AI or plagiarism detectors: it
+shows no detector score and makes no claim about how text will be scored.
 
 ## Fast vs Deep
 
