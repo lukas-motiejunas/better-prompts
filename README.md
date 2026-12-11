@@ -7,6 +7,10 @@ instead of guessing, and shows you what changed.
 
 ![The app at 1280 px after a Deep audit pass](docs/screenshots/real-1280.png)
 
+**Status:** a working local app, built and tested on Windows 10 with Claude CLI 2.1.345. What
+is proven (measured or run, with dates) and what is not is in [STATUS.md](STATUS.md).
+Licence: MIT.
+
 ## Setup (Windows first)
 
 You need:
@@ -16,9 +20,11 @@ You need:
 2. **Claude Code**, signed in. `claude --version` must work in a terminal. Run `claude` once
    to sign in if you have not yet. The app calls `claude -p` for every pass.
 
-Then, in this folder:
+Then get the code and start it:
 
 ```powershell
+git clone https://github.com/lukas-motiejunas/better-prompts.git
+cd better-prompts
 uv sync
 uv run better-prompts serve
 ```
@@ -186,3 +192,12 @@ uv run pytest -q -m "not browser"   # without the headless-Edge test
 Tests never call the real CLI (a guard in `tests/conftest.py` fails any attempt). The
 browser test drives the installed Microsoft Edge headless through Playwright. See
 `CLAUDE.md` for the project rules and `STATUS.md` for what is proven.
+
+Some docs mention `proposals/rewriter-study/`: that study lives outside this repository and is
+not published.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE). The dependencies (FastAPI, Uvicorn, Jinja2, markdown-it-py; for
+the tests pytest, Playwright and httpx2) keep their own licences. The app calls the Claude CLI
+you install and sign in to yourself; it is not part of this repository.
