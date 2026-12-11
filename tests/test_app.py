@@ -175,3 +175,73 @@ def test_writes_must_be_json(client):
     sid = _session(client)
     r = client.post(f"/api/sessions/{sid}/passes", data={"source": "x"})
     assert r.status_code == 415
+
+
+# --- the optional voice rewrite through the API ------------------------------------------
+
+VOICE_SOURCE = "It's worth noting that we leverage the cache. You must fix it. The problem is the cache."
+
+
+def test_a_revision_carries_its_tell_flags_with_location_and_why(client):
+    rev = _run(client, _session(client), source=VOICE_SOURCE).json()
+    kinds = {t["kind"] for t in rev["tells"]}
+    assert {"filler", "corporate"} <= kinds
+    t = next(t for t in rev["tells"] if t["kind"] == "corporate")
+    assert (t["line"], t["excerpt"], t["label"]) == (3, "leverage", "Corporate word") and t["why"]
+    assert rev["rewrite"] is None  # nothing is rewritten until asked
+
+
+def test_rewrite_then_apply_only_the_accepted_hunks(client, fake):
+    sid = _session(client)
+    base = _run(client, sid, source=VOICE_SOURCE).json()
+    r = client.post(f"/api/revisions/{base['id']}/rewrites", json={"mode": "deep", "instruction": ""})
+    assert r.status_code == 201
+    rw = r.json()
+    assert [h["id"] for h in rw["hunks"]] == [1, 2, 3]
+    h1, h2, h3 = rw["hunks"]
+    assert h1["blocked"] == [] and "<del>" in h1["diff_html"] and "<ins>" in h1["diff_html"]
+    assert h2["blocked"][0]["check"] == "certainty" and h3["blocked"][0]["check"] == "audit"
+    assert rw["applied"] is None and [c["kind"] for c in rw["calls"]] == ["voice", "meaning-audit"]
+    # the proposal is shown with its base revision, and no revision was added yet
+    assert client.get(f"/api/revisions/{base['id']}").json()["rewrite"]["id"] == rw["id"]
+    assert len(client.get(f"/api/sessions/{sid}").json()["revisions"]) == 1
+
+    assert client.post(f"/api/rewrites/{rw['id']}/apply", json={"accepted": [1, 2]}).status_code == 400
+    new = client.post(f"/api/rewrites/{rw['id']}/apply", json={"accepted": [1]})
+    assert new.status_code == 201
+    new = new.json()
+    assert new["kind"] == "rewrite" and new["number"] == 2 and new["is_latest"]
+    assert "We use the cache." in new["draft"] and "You must fix it." in new["draft"]
+    assert new["from_rewrite"] == rw["id"]
+    assert client.get(f"/api/rewrites/{rw['id']}").json()["applied"]["revision_id"] == new["id"]
+    assert client.post(f"/api/rewrites/{rw['id']}/apply", json={"accepted": [1]}).status_code == 400
+
+
+def test_rewrite_errors_are_messages(client, fake, monkeypatch):
+    sid = _session(client)
+    base = _run(client, sid, source=VOICE_SOURCE).json()
+    assert client.post("/api/revisions/999/rewrites", json={"mode": "fast"}).status_code == 404
+    assert client.get("/api/rewrites/999").status_code == 404
+    assert client.post("/api/rewrites/999/apply", json={"accepted": [1]}).status_code == 404
+    assert client.post(f"/api/revisions/{base['id']}/rewrites", json={"mode": "turbo"}).status_code == 400
+    assert client.post("/api/rewrites/1/apply", json={"accepted": "1"}).status_code == 400
+    assert client.post("/api/rewrites/1/apply", json={"accepted": [True]}).status_code == 400
+    monkeypatch.setattr(fake, "run_rewrite", lambda req: (_ for _ in ()).throw(EngineError("CLI says no")))
+    r = client.post(f"/api/revisions/{base['id']}/rewrites", json={"mode": "fast"})
+    assert r.status_code == 502 and "CLI says no" in r.json()["detail"]
+
+
+def test_a_hostile_draft_is_escaped_in_the_hunk_diff(client):
+    sid = _session(client)
+    base = _run(client, sid, source="<script>alert(1)</script> We leverage it.").json()
+    rw = client.post(f"/api/revisions/{base['id']}/rewrites", json={"mode": "fast"}).json()
+    assert rw["hunks"] and all("<script>" not in h["diff_html"] for h in rw["hunks"])
+    assert "&lt;script&gt;" in "".join(h["diff_html"] for h in rw["hunks"])
+
+
+def test_a_foreign_origin_cannot_rewrite_or_apply(client):
+    sid = _session(client)
+    base = _run(client, sid, source=VOICE_SOURCE).json()
+    evil = {"Origin": "https://evil.example"}
+    assert client.post(f"/api/revisions/{base['id']}/rewrites", headers=evil, json={"mode": "fast"}).status_code == 403
+    assert client.post("/api/rewrites/1/apply", headers=evil, json={"accepted": [1]}).status_code == 403

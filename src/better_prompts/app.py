@@ -22,8 +22,10 @@ from fastapi.templating import Jinja2Templates
 from .checks import local_findings
 from .engine import Engine
 from .models import EngineError, Guidance
-from .service import restore_revision, run_pass
+from .hunks import hunks_of
+from .service import apply_rewrite, propose_rewrite, restore_revision, run_pass
 from .store import Store
+from .tells import lint
 from .views import diff_html, render_markdown
 
 HERE = Path(__file__).parent
@@ -61,7 +63,25 @@ def create_app(*, store: Store, engine: Engine) -> FastAPI:
         rev["html"] = render_markdown(rev["draft"])
         rev["local_findings"] = local_findings(source, rev["draft"])
         rev["is_latest"] = latest is not None and latest["id"] == rev["id"]
+        # Flag-only and local, so it is computed for every revision shown (ASSUMED: free,
+        # changes nothing). The rewrite itself runs only on request.
+        rev["tells"] = [t.to_dict() for t in lint(rev["draft"])]
+        latest_rw = store.latest_rewrite_for(rev["id"])
+        rev["rewrite"] = rewrite_payload(latest_rw) if latest_rw else None
+        rev["from_rewrite"] = store.rewrite_that_made(rev["id"]) if rev["kind"] == "rewrite" else None
         return rev
+
+    def rewrite_payload(rw: dict) -> dict:
+        """A proposal for the page: hunks with their escaped word diff and gate result."""
+        hunks = []
+        for h in hunks_of(rw["pieces"]):
+            html, _ = diff_html(h["before"], h["after"])
+            hunks.append({"id": h["id"], "before": h["before"], "after": h["after"], "diff_html": html,
+                          "blocked": h["blocked"], "audit": h.get("audit")})
+        out = {k: rw[k] for k in ("id", "revision_id", "mode", "instruction", "tells", "changes", "calls",
+                                   "cost_usd", "audit", "audit_error", "applied", "created_at")}
+        out["hunks"] = hunks
+        return out
 
     def need_session(session_id: int) -> None:
         if not store.session_exists(session_id):
@@ -159,6 +179,40 @@ def create_app(*, store: Store, engine: Engine) -> FastAPI:
             media_type="text/markdown; charset=utf-8",
             headers={"Content-Disposition": f'attachment; filename="{name}"'},
         )
+
+    # --- the optional voice rewrite ---------------------------------------------------
+
+    @app.post("/api/revisions/{rev_id}/rewrites", status_code=201)
+    def new_rewrite(rev_id: int, body: dict = Body(...)):
+        try:
+            rw_id = propose_rewrite(store, engine, revision_id=rev_id, mode=str(body.get("mode") or "fast"),
+                                    instruction=str(body.get("instruction") or ""))
+        except LookupError as e:
+            raise HTTPException(404, str(e)) from e
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        except EngineError as e:
+            raise HTTPException(502, str(e)) from e
+        return rewrite_payload(store.get_rewrite(rw_id))
+
+    @app.get("/api/rewrites/{rw_id}")
+    def get_rewrite(rw_id: int):
+        rw = store.get_rewrite(rw_id)
+        if not rw:
+            raise HTTPException(404, "No such rewrite")
+        return rewrite_payload(rw)
+
+    @app.post("/api/rewrites/{rw_id}/apply", status_code=201)
+    def apply(rw_id: int, body: dict = Body(...)):
+        accepted = body.get("accepted")
+        if not isinstance(accepted, list) or not all(type(i) is int for i in accepted)  # bool is an int subclass; refuse it:
+            raise HTTPException(400, "`accepted` must be a list of hunk numbers")
+        try:
+            return revision_payload(apply_rewrite(store, rw_id, accepted=accepted))
+        except LookupError as e:
+            raise HTTPException(404, str(e)) from e
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
 
     # --- settings --------------------------------------------------------------------
 
