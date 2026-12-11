@@ -112,6 +112,16 @@ input, select, textarea {
 .menu-body fieldset { border: 1px solid var(--line); border-radius: var(--radius); display: grid; gap: 0.4rem; }
 .menu-body label { display: flex; justify-content: space-between; gap: 0.5rem; align-items: center; }
 .menu-body input { width: 10rem; }
+.menu-body.menu-left { left: 0; right: auto; width: 22rem; }
+.menu-body h3 { font-size: 0.9rem; margin: 0.2rem 0 0; }
+.rename { display: flex; gap: 0.4rem; align-items: center; }
+.rename input { flex: 1; min-width: 0; width: auto; }
+.confirm { border: 1px solid var(--warn); border-radius: var(--radius); padding: 0.5rem 0.7rem; }
+.confirm p { margin: 0 0 0.5rem; }
+.confirm .row { display: flex; gap: 0.5rem; }
+#deleted-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.4rem; font-size: 0.88rem; }
+#deleted-list li { display: flex; flex-wrap: wrap; gap: 0.3rem; align-items: center; }
+#deleted-list button { margin-left: auto; padding: 0.15rem 0.6rem; }
 
 /* --- three columns --- */
 .columns {

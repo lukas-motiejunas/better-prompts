@@ -194,3 +194,95 @@ def test_cancellations_are_append_only(store):
             store._db.execute("UPDATE cancellations SET mode = 'fast'")
         with pytest.raises(sqlite3.DatabaseError, match="append-only"):
             store._db.execute("DELETE FROM cancellations")
+
+
+# --- renaming and soft-deleting sessions ----------------------------------------------------
+
+
+class Clock:
+    def __init__(self):
+        from datetime import datetime, timezone
+
+        self.t = datetime(2026, 12, 11, 12, 0, tzinfo=timezone.utc)
+
+    def __call__(self):
+        return self.t
+
+    def advance(self, **kw):
+        from datetime import timedelta
+
+        self.t += timedelta(**kw)
+
+
+@pytest.fixture
+def clocked(tmp_path):
+    clock = Clock()
+    return Store(tmp_path / "bp.sqlite3", clock=clock), clock
+
+
+def test_a_session_can_be_renamed_and_an_empty_name_falls_back_to_the_first_line(store):
+    sid = store.create_session()
+    store.add_source(sid, "\n  First line here\nmore")
+    assert store.list_sessions()[0]["title"] == "First line here"
+    store.rename_session(sid, "  Video export brief  ")
+    (s,) = store.list_sessions()
+    assert (s["title"], s["named"]) == ("Video export brief", True)
+    assert store.get_session(sid)["title"] == "Video export brief"
+    store.rename_session(sid, "   ")
+    assert (store.list_sessions()[0]["title"], store.list_sessions()[0]["named"]) == ("First line here", False)
+
+
+@pytest.mark.parametrize("bad", ["x" * 121, 5, None])
+def test_a_bad_session_name_is_refused(store, bad):
+    sid = store.create_session()
+    with pytest.raises(ValueError):
+        store.rename_session(sid, bad)
+    with pytest.raises(LookupError):
+        store.rename_session(999, "ok")
+
+
+def test_deleting_a_session_hides_it_but_keeps_every_row(clocked):
+    store, clock = clocked
+    keep, gone = store.create_session(), store.create_session()
+    src = store.add_source(gone, "text")
+    rid = _rev(store, gone, src)
+    store.delete_session(gone)
+    assert [s["id"] for s in store.list_sessions()] == [keep]
+    assert not store.session_exists(gone) and store.session_exists(keep)
+    assert store.get_revision(rid)["draft"] == "# d"  # soft: the data is all still there
+    (d,) = store.list_deleted_sessions()
+    assert d["id"] == gone and d["title"] == "text"
+    assert d["deleted_at"] == "2026-12-11T12:00:00+00:00"
+    assert d["restorable_until"] == "2026-12-18T12:00:00+00:00"
+    with pytest.raises(ValueError, match="already deleted"):
+        store.delete_session(gone)
+    with pytest.raises(LookupError):
+        store.delete_session(999)
+
+
+def test_a_deleted_session_is_restorable_for_7_days(clocked):
+    store, clock = clocked
+    sid = store.create_session()
+    store.delete_session(sid)
+    clock.advance(days=6, hours=23)
+    store.restore_session(sid)
+    assert store.session_exists(sid) and store.list_deleted_sessions() == []
+    with pytest.raises(ValueError, match="not deleted"):
+        store.restore_session(sid)
+    # deleted again: the 7 days count from the latest delete
+    store.delete_session(sid)
+    clock.advance(days=7, seconds=1)
+    assert store.list_deleted_sessions() == []
+    with pytest.raises(ValueError, match="7 days"):
+        store.restore_session(sid)
+    assert not store.session_exists(sid)
+
+
+def test_session_events_are_append_only(store):
+    sid = store.create_session()
+    store.delete_session(sid)
+    with store._lock:
+        with pytest.raises(sqlite3.DatabaseError, match="append-only"):
+            store._db.execute("UPDATE session_events SET action = 'restore'")
+        with pytest.raises(sqlite3.DatabaseError, match="append-only"):
+            store._db.execute("DELETE FROM session_events")

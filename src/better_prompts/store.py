@@ -1,7 +1,8 @@
 """SQLite storage for sessions, sources, revisions, questions, answers, CLI calls and settings.
 
 AXIOM: sources, revisions, questions, calls, rewrites, rewrite_applications and
-cancellations are append-only. Triggers make the
+cancellations are append-only, and so is session_events: a delete or restore of a session
+is an event, and a session is deleted while its latest event is a delete (soft delete). Triggers make the
 database ABORT any UPDATE or DELETE on them, so the source is never overwritten and every
 revision is kept even if application code someday tries otherwise. Only `answers`
 (the owner may change an answer), `settings` and session titles are mutable.
@@ -16,13 +17,17 @@ import json
 import re
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .models import CallStats, Question
 
 APPEND_ONLY = ("sources", "revisions", "questions", "calls", "rewrites", "rewrite_applications",
-               "cancellations")
+               "cancellations", "session_events")
+# A deleted session can be restored for this long. After it, it stays hidden for good, but
+# its rows are NOT erased: every table holding its content is append-only (CLAUDE.md).
+RESTORE_WINDOW = timedelta(days=7)
+TITLE_MAX = 120
 
 DEFAULT_SETTINGS = {
     "fast_model": "haiku",
@@ -129,6 +134,13 @@ CREATE TABLE IF NOT EXISTS cancellations (
     wall_ms INTEGER NOT NULL,
     created_at TEXT NOT NULL
 );
+-- Soft delete: a session's latest event decides whether it is deleted. Nothing is erased.
+CREATE TABLE IF NOT EXISTS session_events (
+    id INTEGER PRIMARY KEY,
+    session_id INTEGER NOT NULL REFERENCES sessions(id),
+    action TEXT NOT NULL CHECK (action IN ('delete', 'restore')),
+    at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -148,8 +160,14 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+# The latest delete/restore event per session.
+_LATEST_EVENT = """(SELECT e.action FROM session_events e WHERE e.session_id = s.id ORDER BY e.id DESC LIMIT 1)"""
+
+
 class Store:
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, clock=None):
+        # `clock` returns an aware datetime; injected by tests of the 7-day restore window.
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
@@ -176,27 +194,92 @@ class Store:
             cur = self._db.execute("INSERT INTO sessions (title, created_at) VALUES (?, ?)", (title, _now()))
             return cur.lastrowid
 
-    def list_sessions(self) -> list[dict]:
-        """Newest first. A session without a title is named by the first line of its source."""
+    def _session_rows(self, where: str, args: tuple = ()) -> list[dict]:
+        """Sessions for the picker or the deleted list. A session without a title is named by
+        the first line of its source (`named` says whether the owner gave it a name)."""
         with self._lock:
             rows = self._db.execute(
-                """SELECT s.id, s.title, s.created_at,
+                f"""SELECT s.id, s.title, s.created_at, {_LATEST_EVENT} AS latest_event,
+                          (SELECT e.at FROM session_events e WHERE e.session_id = s.id
+                             AND e.action = 'delete' ORDER BY e.id DESC LIMIT 1) AS deleted_at,
                           (SELECT text FROM sources WHERE session_id = s.id ORDER BY id LIMIT 1) AS first_source,
                           (SELECT COUNT(*) FROM revisions WHERE session_id = s.id) AS revisions
-                   FROM sessions s ORDER BY s.id DESC"""
+                   FROM sessions s WHERE {where} ORDER BY s.id DESC""",
+                args,
             ).fetchall()
         out = []
         for r in rows:
-            title = r["title"] or next(
-                (ln.strip() for ln in (r["first_source"] or "").splitlines() if ln.strip()), "Untitled"
-            )
-            out.append({"id": r["id"], "title": title[:60], "created_at": r["created_at"],
-                        "revisions": r["revisions"]})
+            auto = next((ln.strip() for ln in (r["first_source"] or "").splitlines() if ln.strip()), "Untitled")
+            title = r["title"] or auto
+            out.append({"id": r["id"], "title": title[:60], "auto_title": auto[:60], "named": bool(r["title"]),
+                        "created_at": r["created_at"], "revisions": r["revisions"],
+                        "deleted": r["latest_event"] == "delete", "deleted_at": r["deleted_at"]})
         return out
 
-    def session_exists(self, session_id: int) -> bool:
+    def list_sessions(self) -> list[dict]:
+        """The sessions that are not deleted, newest first."""
+        return [s for s in self._session_rows("1") if not s["deleted"]]
+
+    def list_deleted_sessions(self) -> list[dict]:
+        """Deleted sessions that can still be restored (within RESTORE_WINDOW), newest first."""
+        out = []
+        for s in self._session_rows("1"):
+            if s["deleted"]:
+                until = datetime.fromisoformat(s["deleted_at"]) + RESTORE_WINDOW
+                if self._clock() <= until:
+                    out.append(s | {"restorable_until": until.isoformat(timespec="seconds")})
+        return out
+
+    def get_session(self, session_id: int) -> dict | None:
+        rows = self._session_rows("s.id = ?", (session_id,))
+        if not rows:
+            return None
         with self._lock:
-            return self._db.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone() is not None
+            raw = self._db.execute("SELECT title FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        return rows[0] | {"title": raw["title"] or rows[0]["title"], "custom_title": raw["title"]}
+
+    def session_exists(self, session_id: int) -> bool:
+        """True for a session that exists and is not deleted."""
+        s = self.get_session(session_id)
+        return s is not None and not s["deleted"]
+
+    def rename_session(self, session_id: int, title) -> None:
+        """'' (or only spaces) clears the name: the picker shows the first source line again."""
+        if not isinstance(title, str):
+            raise ValueError("The name must be text.")
+        title = " ".join(title.split())
+        if len(title) > TITLE_MAX:
+            raise ValueError(f"The name is longer than {TITLE_MAX} characters.")
+        if not self.session_exists(session_id):
+            raise LookupError(f"no session {session_id}")
+        with self._lock, self._db:
+            self._db.execute("UPDATE sessions SET title = ? WHERE id = ?", (title, session_id))
+
+    def delete_session(self, session_id: int) -> str:
+        """Soft delete. Returns the moment until which it can be restored (ISO 8601, UTC)."""
+        s = self.get_session(session_id)
+        if s is None:
+            raise LookupError(f"no session {session_id}")
+        if s["deleted"]:
+            raise ValueError("This session is already deleted.")
+        now = self._clock()
+        self._event(session_id, "delete", now)
+        return (now + RESTORE_WINDOW).isoformat(timespec="seconds")
+
+    def restore_session(self, session_id: int) -> None:
+        s = self.get_session(session_id)
+        if s is None:
+            raise LookupError(f"no session {session_id}")
+        if not s["deleted"]:
+            raise ValueError("This session is not deleted.")
+        if self._clock() > datetime.fromisoformat(s["deleted_at"]) + RESTORE_WINDOW:
+            raise ValueError("This session was deleted more than 7 days ago and can no longer be restored.")
+        self._event(session_id, "restore", self._clock())
+
+    def _event(self, session_id: int, action: str, at: datetime) -> None:
+        with self._lock, self._db:
+            self._db.execute("INSERT INTO session_events (session_id, action, at) VALUES (?, ?, ?)",
+                             (session_id, action, at.isoformat(timespec="seconds")))
 
     def session_cost(self, session_id: int) -> float:
         """Every CLI call of the session: passes and audits, plus voice rewrite proposals

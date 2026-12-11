@@ -61,10 +61,23 @@ def create_app(*, store: Store, engine: Engine) -> FastAPI:
 
     # --- helpers ---------------------------------------------------------------------
 
-    def revision_payload(rev_id: int) -> dict:
+    def live_revision(rev_id: int) -> dict:
+        """A revision of a session that is not deleted (a deleted session's rows stay in the
+        database, but nothing serves or changes them until it is restored)."""
         rev = store.get_revision(rev_id)
-        if not rev:
+        if not rev or not store.session_exists(rev["session_id"]):
             raise HTTPException(404, "No such revision")
+        return rev
+
+    def live_rewrite(rw_id: int) -> dict:
+        rw = store.get_rewrite(rw_id)
+        if not rw:
+            raise HTTPException(404, "No such rewrite")
+        live_revision(rw["revision_id"])
+        return rw
+
+    def revision_payload(rev_id: int) -> dict:
+        rev = live_revision(rev_id)
         source = store.get_source(rev["source_id"])["text"]
         latest = store.latest_revision(rev["session_id"])
         rev["html"] = render_markdown(rev["draft"])
@@ -138,13 +151,53 @@ def create_app(*, store: Store, engine: Engine) -> FastAPI:
     def new_session():
         return {"id": store.create_session()}
 
+    @app.get("/api/deleted-sessions")
+    def deleted_sessions():
+        """Deleted sessions that can still be restored (7 days), newest first."""
+        return store.list_deleted_sessions()
+
+    @app.patch("/api/sessions/{session_id}")
+    def rename(session_id: int, body: dict = Body(...)):
+        need_session(session_id)
+        if "title" not in body:
+            raise HTTPException(400, "Send the new name as `title` ('' clears it).")
+        try:
+            store.rename_session(session_id, body["title"])
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        return next(s for s in store.list_sessions() if s["id"] == session_id)
+
+    @app.delete("/api/sessions/{session_id}")
+    def delete(session_id: int, body: dict = Body(...)):
+        """Soft delete. The confirm step is enforced here too, not only in the page."""
+        need_session(session_id)
+        if body.get("confirm") is not True:
+            raise HTTPException(400, "Deleting a session needs a confirm step: send {\"confirm\": true}.")
+        if runs.get(session_id):
+            raise HTTPException(409, "A pass is running in this session; cancel it or wait, then delete.")
+        return {"deleted": session_id, "restorable_until": store.delete_session(session_id)}
+
+    @app.post("/api/sessions/{session_id}/restore")
+    def restore_session(session_id: int):
+        try:
+            store.restore_session(session_id)
+        except LookupError as e:
+            raise HTTPException(404, "No such session") from e
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        return {"restored": session_id}
+
     @app.get("/api/sessions/{session_id}")
     def session_state(session_id: int):
         need_session(session_id)
         src = store.latest_source(session_id)
         latest = store.latest_revision(session_id)
+        info = store.get_session(session_id)
         return {
             "id": session_id,
+            "title": info["title"],
+            "custom_title": info["custom_title"],
+            "auto_title": info["auto_title"],
             "source": src["text"] if src else "",
             "revisions": store.list_revisions(session_id),
             "latest_revision_id": latest["id"] if latest else None,
@@ -193,9 +246,7 @@ def create_app(*, store: Store, engine: Engine) -> FastAPI:
     @app.get("/api/revisions/{rev_id}/diff")
     def revision_diff(rev_id: int, against: int | None = None):
         """Source -> this revision; or, with `against`, that revision's draft -> this one."""
-        rev = store.get_revision(rev_id)
-        if not rev:
-            raise HTTPException(404, "No such revision")
+        rev = live_revision(rev_id)
         if against is None:
             old, frm = store.get_source(rev["source_id"])["text"], {"kind": "source"}
         else:
@@ -210,6 +261,7 @@ def create_app(*, store: Store, engine: Engine) -> FastAPI:
 
     @app.post("/api/revisions/{rev_id}/restore", status_code=201)
     def restore(rev_id: int):
+        live_revision(rev_id)
         try:
             return revision_payload(restore_revision(store, rev_id))
         except LookupError as e:
@@ -217,9 +269,7 @@ def create_app(*, store: Store, engine: Engine) -> FastAPI:
 
     @app.get("/api/revisions/{rev_id}/export")
     def export(rev_id: int):
-        rev = store.get_revision(rev_id)
-        if not rev:
-            raise HTTPException(404, "No such revision")
+        rev = live_revision(rev_id)
         name = f"better-prompt-s{rev['session_id']}-r{rev['number']}.md"
         return Response(
             rev["draft"].encode("utf-8"),
@@ -231,9 +281,7 @@ def create_app(*, store: Store, engine: Engine) -> FastAPI:
 
     @app.post("/api/revisions/{rev_id}/rewrites", status_code=201)
     def new_rewrite(rev_id: int, body: dict = Body(...)):
-        rev = store.get_revision(rev_id)
-        if not rev:
-            raise HTTPException(404, "No such revision")
+        rev = live_revision(rev_id)
         mode = str(body.get("mode") or "fast")
         rw_id = run_registered(rev["session_id"], "rewrite", mode, lambda control: propose_rewrite(
             store, engine, revision_id=rev_id, mode=mode, instruction=str(body.get("instruction") or ""),
@@ -243,10 +291,7 @@ def create_app(*, store: Store, engine: Engine) -> FastAPI:
 
     @app.get("/api/rewrites/{rw_id}")
     def get_rewrite(rw_id: int):
-        rw = store.get_rewrite(rw_id)
-        if not rw:
-            raise HTTPException(404, "No such rewrite")
-        return rewrite_payload(rw)
+        return rewrite_payload(live_rewrite(rw_id))
 
     @app.post("/api/rewrites/{rw_id}/apply", status_code=201)
     def apply(rw_id: int, body: dict = Body(...)):
@@ -254,6 +299,7 @@ def create_app(*, store: Store, engine: Engine) -> FastAPI:
         # `type(i) is int`, not isinstance: a bool is an int subclass, and True is no hunk number.
         if not isinstance(accepted, list) or not all(type(i) is int for i in accepted):
             raise HTTPException(400, "`accepted` must be a list of hunk numbers")
+        live_rewrite(rw_id)
         try:
             return revision_payload(apply_rewrite(store, rw_id, accepted=accepted))
         except LookupError as e:

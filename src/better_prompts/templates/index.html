@@ -19,6 +19,29 @@
       </select>
     </label>
     <button type="button" id="new-session" class="ghost" title="Start a new session (the current one is kept)">New</button>
+    <details id="session-menu" class="menu">
+      <summary title="Rename or delete this session; restore a deleted one">Session ▾</summary>
+      <div class="menu-body menu-left">
+        <form id="rename-form" class="rename">
+          <label for="session-title">Name</label>
+          <input id="session-title" maxlength="120" autocomplete="off">
+          <button type="submit" id="rename-session" class="secondary">Rename</button>
+        </form>
+        <p class="hint">Leave the name empty to name the session by its first source line.</p>
+        <button type="button" id="delete-session" class="danger">Delete this session…</button>
+        <div id="delete-confirm" class="confirm" role="alertdialog" aria-labelledby="delete-question" hidden>
+          <p id="delete-question"></p>
+          <div class="row">
+            <button type="button" id="delete-yes" class="danger">Delete</button>
+            <button type="button" id="delete-cancel" class="ghost">Keep it</button>
+          </div>
+        </div>
+        <div id="deleted-box" hidden>
+          <h3>Recently deleted</h3>
+          <ul id="deleted-list"></ul>
+        </div>
+      </div>
+    </details>
     <span class="spacer"></span>
     <details id="settings-menu" class="menu">
       <summary title="Models and effort for Fast and Deep">Fast ▾</summary>

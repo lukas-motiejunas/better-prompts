@@ -347,3 +347,68 @@ def test_a_revision_diff_is_escaped_and_stays_inside_one_session(client, fake, m
     r = client.get(f"/api/revisions/{r2}/diff", params={"against": other})
     assert r.status_code == 400 and "same session" in r.json()["detail"]
     assert client.get(f"/api/revisions/{r2}/diff", params={"against": 999}).status_code == 404
+
+
+# --- rename and soft-delete sessions -----------------------------------------------------------
+
+
+def test_rename_a_session(client):
+    sid = _session(client)
+    _run(client, sid)
+    r = client.patch(f"/api/sessions/{sid}", json={"title": "Video brief"})
+    assert r.status_code == 200 and r.json()["title"] == "Video brief"
+    assert client.get(f"/api/sessions/{sid}").json()["custom_title"] == "Video brief"
+    assert [s["title"] for s in client.get("/api/sessions").json()] == ["Video brief"]
+    assert "Video brief" in client.get(f"/?session={sid}").text
+    for bad in [{"title": "x" * 121}, {"title": 7}, {}]:
+        assert client.patch(f"/api/sessions/{sid}", json=bad).status_code == 400, bad
+    assert client.patch("/api/sessions/999", json={"title": "x"}).status_code == 404
+
+
+def test_delete_needs_confirm_then_hides_the_session_until_restored(client):
+    keep, sid = _session(client), _session(client)
+    rid = _run(client, sid).json()["id"]
+    # no confirm: refused, nothing changes
+    r = client.request("DELETE", f"/api/sessions/{sid}", json={})
+    assert r.status_code == 400 and "confirm" in r.json()["detail"].lower()
+    assert client.get(f"/api/sessions/{sid}").status_code == 200
+
+    r = client.request("DELETE", f"/api/sessions/{sid}", json={"confirm": True})
+    assert r.status_code == 200 and r.json()["restorable_until"]
+    assert [s["id"] for s in client.get("/api/sessions").json()] == [keep]
+    # gone from every endpoint: state, passes, its revisions; the page falls back to another session
+    assert client.get(f"/api/sessions/{sid}").status_code == 404
+    assert _run(client, sid).status_code == 404
+    for path in [f"/api/revisions/{rid}", f"/api/revisions/{rid}/diff", f"/api/revisions/{rid}/export"]:
+        assert client.get(path).status_code == 404, path
+    assert client.post(f"/api/revisions/{rid}/restore", json={}).status_code == 404
+    assert client.post(f"/api/revisions/{rid}/rewrites", json={}).status_code == 404
+    assert client.get(f"/?session={sid}", follow_redirects=False).status_code in (302, 307)
+    (d,) = client.get("/api/deleted-sessions").json()
+    assert d["id"] == sid and d["restorable_until"] == r.json()["restorable_until"]
+
+    r = client.post(f"/api/sessions/{sid}/restore", json={})
+    assert r.status_code == 200
+    assert client.get(f"/api/revisions/{rid}").json()["draft"].startswith("# Clean prompt")
+    assert client.get("/api/deleted-sessions").json() == []
+    assert client.post(f"/api/sessions/{sid}/restore", json={}).status_code == 400  # not deleted
+    assert client.post("/api/sessions/999/restore", json={}).status_code == 404
+
+
+def test_a_session_cannot_be_deleted_while_a_pass_runs_in_it(tmp_path):
+    client = TestClient(create_app(store=Store(tmp_path / "bp.sqlite3"), engine=FakeEngine(delay_s=30)), base_url=BASE)
+    sid = _session(client)
+    th, box = _in_thread(lambda: _run(client, sid))
+    assert _wait(lambda: client.get(f"/api/sessions/{sid}").json()["running"])
+    r = client.request("DELETE", f"/api/sessions/{sid}", json={"confirm": True})
+    assert r.status_code == 409
+    client.post(f"/api/sessions/{sid}/cancel", json={})
+    th.join(10)
+
+
+def test_a_foreign_origin_cannot_rename_or_delete(client):
+    sid = _session(client)
+    evil = {"Origin": "http://evil.example"}
+    assert client.patch(f"/api/sessions/{sid}", json={"title": "x"}, headers=evil).status_code == 403
+    assert client.request("DELETE", f"/api/sessions/{sid}", json={"confirm": True}, headers=evil).status_code == 403
+    assert client.request("DELETE", f"/api/sessions/{sid}", content=b"{}").status_code == 415

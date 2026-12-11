@@ -463,6 +463,7 @@ $("#cancel").addEventListener("click", async () => {
 // ---------- session ----------
 async function loadSession() {
   const s = await api("GET", `/api/sessions/${state.sessionId}`);
+  state.title = s.title;
   renderCancellations(s.cancellations);
   state.revisions = s.revisions;
   state.latestId = s.latest_revision_id;
@@ -475,6 +476,81 @@ async function loadSession() {
 }
 
 $("#session-select").addEventListener("change", (e) => (location.href = `/?session=${e.target.value}`));
+
+// ---------- session menu: rename, delete (after a confirm step), restore ----------
+const fmtWhen = (iso) => new Date(iso).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+
+async function fillSessionMenu() {
+  $("#delete-confirm").hidden = true;
+  $("#delete-session").hidden = false;
+  try {
+    const [s, deleted] = await Promise.all([
+      api("GET", `/api/sessions/${state.sessionId}`),
+      api("GET", "/api/deleted-sessions"),
+    ]);
+    state.title = s.title;
+    $("#session-title").value = s.custom_title || "";
+    $("#session-title").placeholder = s.auto_title;
+    $("#deleted-box").hidden = !deleted.length;
+    $("#deleted-list").replaceChildren(
+      ...deleted.map((d) => {
+        const btn = el("button", { type: "button", className: "ghost", textContent: "Restore" });
+        btn.addEventListener("click", () => restoreSession(d.id));
+        return el("li", {},
+          el("span", { textContent: `#${d.id} · ${d.title}` }),
+          el("span", { className: "hint", textContent: ` · deleted ${fmtWhen(d.deleted_at)}, restorable until ${fmtWhen(d.restorable_until)}` }),
+          btn);
+      }),
+    );
+  } catch (e) {
+    say(e.message, { error: true });
+  }
+}
+$("#session-menu").addEventListener("toggle", (e) => e.target.open && fillSessionMenu());
+
+$("#rename-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    const s = await api("PATCH", `/api/sessions/${state.sessionId}`, { title: $("#session-title").value });
+    state.title = s.title;
+    const opt = $(`#session-select option[value="${state.sessionId}"]`);
+    if (opt) opt.textContent = `#${s.id} · ${s.title}`;
+    say(s.named ? `Renamed to “${s.title}”.` : "Name cleared: the first source line names the session.");
+  } catch (err) {
+    say(err.message, { error: true });
+  }
+});
+
+$("#delete-session").addEventListener("click", () => {
+  $("#delete-question").textContent =
+    `Delete “${state.title}”? It leaves the session list. You can restore it from this menu for 7 days.`;
+  $("#delete-confirm").hidden = false;
+  $("#delete-session").hidden = true;
+  $("#delete-cancel").focus();
+});
+$("#delete-cancel").addEventListener("click", () => {
+  $("#delete-confirm").hidden = true;
+  $("#delete-session").hidden = false;
+});
+$("#delete-yes").addEventListener("click", async () => {
+  try {
+    await api("DELETE", `/api/sessions/${state.sessionId}`, { confirm: true });
+    localStorage.removeItem(srcKey());
+    const rest = await api("GET", "/api/sessions");
+    location.href = rest.length ? `/?session=${rest[0].id}` : "/";
+  } catch (err) {
+    say(err.message, { error: true });
+  }
+});
+
+async function restoreSession(id) {
+  try {
+    await api("POST", `/api/sessions/${id}/restore`, {});
+    location.href = `/?session=${id}`;
+  } catch (err) {
+    say(err.message, { error: true });
+  }
+}
 $("#new-session").addEventListener("click", async () => {
   const s = await api("POST", "/api/sessions", {});
   location.href = `/?session=${s.id}`;

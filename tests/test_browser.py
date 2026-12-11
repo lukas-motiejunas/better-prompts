@@ -267,3 +267,57 @@ def test_compare_any_two_revisions_in_the_diff_tab(server):
         expect(page.locator("#diff del").last).to_contain_text("add the video part")
         browser.close()
     assert errors == []
+
+
+def test_rename_delete_with_confirm_and_restore_a_session(server):
+    url, fake = server
+    expect = sync_api.expect
+    with sync_api.sync_playwright() as p:
+        browser, page, errors = _page(p, url)
+        # two sessions; the second is the one we rename and delete
+        page.fill("#source", "keep me\nfirst session")
+        page.click("#send")
+        expect(page.locator("#revisions option")).to_have_count(1)
+        page.click("#new-session")
+        page.wait_for_url("**/?session=2")
+        page.fill("#source", "throwaway notes\nsecond")
+        page.click("#send")
+        expect(page.locator("#revisions option")).to_have_count(1)
+
+        # rename
+        page.click("#session-menu summary")
+        expect(page.locator("#session-title")).to_have_attribute("placeholder", "throwaway notes")
+        page.fill("#session-title", "Video brief")
+        page.click("#rename-session")
+        expect(page.locator("#session-select option:checked")).to_have_text("#2 · Video brief")
+        page.reload()
+        expect(page.locator("#session-select option:checked")).to_have_text("#2 · Video brief")
+
+        # delete asks first; "Keep it" changes nothing
+        page.click("#session-menu summary")
+        expect(page.locator("#delete-confirm")).to_be_hidden()
+        page.click("#delete-session")
+        expect(page.locator("#delete-confirm")).to_be_visible()
+        expect(page.locator("#delete-confirm")).to_contain_text("Video brief")
+        expect(page.locator("#delete-confirm")).to_contain_text("7 days")
+        page.click("#delete-cancel")
+        expect(page.locator("#delete-confirm")).to_be_hidden()
+        assert page.evaluate("fetch('/api/sessions').then(r => r.json()).then(s => s.length)") == 2
+
+        # confirmed: the page moves to the other session; the deleted one is restorable
+        page.click("#delete-session")
+        page.click("#delete-yes")
+        page.wait_for_url("**/?session=1")
+        expect(page.locator("#session-select option")).to_have_count(1)
+        page.click("#session-menu summary")
+        item = page.locator("#deleted-list li")
+        expect(item).to_have_count(1)
+        expect(item).to_contain_text("Video brief")
+        expect(item).to_contain_text("restorable until")
+        item.locator("button").click()
+        page.wait_for_url("**/?session=2")
+        expect(page.locator("#session-select option")).to_have_count(2)
+        expect(page.locator("#revisions option")).to_have_count(1)  # its revisions came back
+        expect(page.locator("#raw")).to_contain_text("throwaway notes")
+        browser.close()
+    assert errors == []
