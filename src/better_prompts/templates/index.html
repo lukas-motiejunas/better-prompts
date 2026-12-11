@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Better Prompts</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body data-session="{{ session_id }}">
+  <header class="topbar">
+    <h1 class="brand">Better Prompts</h1>
+    <label class="session-pick">
+      <span class="sr-only">Session</span>
+      <select id="session-select" title="Switch session">
+        {% for s in sessions %}
+        <option value="{{ s.id }}" {% if s.id == session_id %}selected{% endif %}>#{{ s.id }} · {{ s.title }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <button type="button" id="new-session" class="ghost" title="Start a new session (the current one is kept)">New</button>
+    <span class="spacer"></span>
+    <details id="settings-menu" class="menu">
+      <summary title="Models and effort for Fast and Deep">Fast ▾</summary>
+      <form id="settings-form" class="menu-body">
+        <p class="hint">Fast runs on every Send. Deep audit uses a stronger model and adds a faithfulness check.</p>
+        <fieldset>
+          <legend>Fast (default)</legend>
+          <label>Model <input name="fast_model" value="{{ settings.fast_model }}" autocomplete="off"></label>
+          <label>Effort <select name="fast_effort">
+            {% for e in ["low", "medium", "high", "xhigh", "max"] %}<option {% if settings.fast_effort == e %}selected{% endif %}>{{ e }}</option>{% endfor %}
+          </select></label>
+        </fieldset>
+        <fieldset>
+          <legend>Deep audit</legend>
+          <label>Model <input name="deep_model" value="{{ settings.deep_model }}" autocomplete="off"></label>
+          <label>Effort <select name="deep_effort">
+            {% for e in ["low", "medium", "high", "xhigh", "max"] %}<option {% if settings.deep_effort == e %}selected{% endif %}>{{ e }}</option>{% endfor %}
+          </select></label>
+        </fieldset>
+        <button type="submit">Save settings</button>
+      </form>
+    </details>
+    <button type="button" id="deep" class="secondary" title="Rewrite with the Deep model, then check every requirement, quote and attribution">Deep audit</button>
+  </header>
+
+  <main class="columns">
+    <section class="col" id="source-col" aria-labelledby="source-h">
+      <div class="col-head">
+        <h2 id="source-h">Source</h2>
+        <span class="count" id="source-count">0 chars</span>
+        <label class="toggle"><input type="checkbox" id="mono"> Monospace</label>
+      </div>
+      <textarea id="source" spellcheck="false"
+        placeholder="Paste the long, messy text here: notes, quotes, code, who said what. It is never overwritten; each pass keeps a copy."></textarea>
+    </section>
+
+    <section class="col" id="guidance" aria-labelledby="guidance-h">
+      <div class="col-head"><h2 id="guidance-h">Guidance</h2></div>
+      <form id="guidance-form" class="checks">
+        <label><input type="checkbox" name="spelling_only" checked> Fix spelling only</label>
+        <label><input type="checkbox" name="regroup"> Regroup, keep content</label>
+        <label><input type="checkbox" name="adapt_claude_code"> Adapt for Claude Code</label>
+        <label><input type="checkbox" name="quotes_exact" checked> Keep quotes exact</label>
+        <label><input type="checkbox" name="keep_attribution" checked> Keep who-said-what</label>
+        <label class="free">Anything else
+          <textarea name="free_text" rows="3" placeholder="e.g. British spelling; keep the Lithuanian bits"></textarea>
+        </label>
+      </form>
+
+      <div class="panel" id="questions-panel">
+        <h3>Questions <span class="badge" id="q-count">0</span></h3>
+        <div id="questions"><p class="empty">No open questions.</p></div>
+      </div>
+
+      <div class="panel" id="findings-panel" hidden>
+        <h3>Not found verbatim <span class="badge warn" id="f-count">0</span></h3>
+        <p class="hint">Quotes or code blocks from the source that the draft does not contain word-for-word. Check whether that was intended.</p>
+        <ul id="findings"></ul>
+      </div>
+
+      <div class="panel" id="changes-panel" hidden>
+        <h3>What this pass did</h3>
+        <ul id="changes"></ul>
+      </div>
+    </section>
+
+    <section class="col" id="result" aria-labelledby="result-h">
+      <div class="col-head">
+        <h2 id="result-h">Result</h2>
+        <div class="tabs" role="tablist">
+          <button type="button" role="tab" data-tab="rendered" aria-selected="true">Rendered</button>
+          <button type="button" role="tab" data-tab="raw" aria-selected="false">Raw</button>
+          <button type="button" role="tab" data-tab="diff" aria-selected="false">Diff</button>
+          <button type="button" role="tab" data-tab="audit" aria-selected="false" hidden>Audit</button>
+        </div>
+      </div>
+      <div class="rev-bar">
+        <label>Revision <select id="revisions" title="Every pass is kept"></select></label>
+        <button type="button" id="restore" class="ghost" hidden title="Copy this draft into a new revision and continue from it">Restore</button>
+        <span class="meta" id="pass-meta"></span>
+      </div>
+      <p class="hint cost-note">Time and cost are read from the CLI's JSON. Cost is <strong>API-equivalent</strong> (what the tokens would cost on the API), not a bill.</p>
+      <div class="pane" data-pane="rendered" id="rendered"><p class="empty">Paste a source, set the guidance, then press Send.</p></div>
+      <pre class="pane" data-pane="raw" id="raw" hidden></pre>
+      <div class="pane" data-pane="diff" id="diff" hidden></div>
+      <div class="pane" data-pane="audit" id="audit" hidden></div>
+    </section>
+  </main>
+
+  <footer class="chatbar">
+    <form id="chat-form">
+      <label class="sr-only" for="chat">Instruction for the next pass</label>
+      <input id="chat" autocomplete="off" placeholder="you missed the part about the video… (leave empty to just run a pass)">
+      <button type="submit" id="send">Send</button>
+    </form>
+    <div class="out">
+      <button type="button" id="copy" class="ghost">Copy .md</button>
+      <button type="button" id="export" class="ghost">Export .md</button>
+    </div>
+  </footer>
+  <div id="status" role="status" aria-live="polite"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

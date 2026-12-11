@@ -1,0 +1,374 @@
+// Better Prompts page logic. Vanilla JS, no build step, no network beyond this server.
+//
+// SAFETY: questions, changes and audit rows come from the model, so they are written with
+// textContent only. innerHTML is used only for server-rendered HTML that the server has
+// already escaped (the Markdown preview with raw HTML off, and the diff).
+"use strict";
+
+const $ = (sel) => document.querySelector(sel);
+const el = (tag, props = {}, ...kids) => {
+  const n = document.createElement(tag);
+  Object.assign(n, props);
+  for (const k of kids) n.append(k);
+  return n;
+};
+
+const state = {
+  sessionId: Number(document.body.dataset.session),
+  revisions: [],
+  latestId: null,
+  current: null, // the revision payload being viewed
+  tab: "rendered",
+  busy: false,
+};
+
+// ---------- HTTP ----------
+async function api(method, url, body) {
+  const opts = { method, headers: {} };
+  if (body !== undefined) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(url, opts);
+  const data = res.headers.get("content-type")?.includes("json") ? await res.json() : null;
+  if (!res.ok) throw new Error((data && data.detail) || `${res.status} ${res.statusText}`);
+  return data;
+}
+
+let statusTimer = null;
+function say(msg, { error = false, sticky = false } = {}) {
+  const s = $("#status");
+  s.textContent = msg;
+  s.classList.toggle("error", error);
+  clearTimeout(statusTimer);
+  if (!sticky && msg) statusTimer = setTimeout(() => (s.textContent = ""), error ? 9000 : 3500);
+}
+
+// ---------- formatting ----------
+const fmtMs = (ms) => (ms == null ? "?" : ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`);
+const fmtUsd = (v) => (v == null ? "n/a" : `$${v < 0.01 ? v.toFixed(4) : v.toFixed(3)}`);
+const fmtTok = (n) => (n == null ? "?" : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+
+function passMeta(rev) {
+  if (rev.kind === "restore") return `Restored from an earlier revision · no CLI call`;
+  const parts = rev.calls.map((c) => {
+    const u = c.usage || {};
+    const inTok = (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
+    return `${c.kind} ${c.model}/${c.effort} · ${fmtMs(c.wall_ms)} · ${fmtUsd(c.cost_usd)} · ${fmtTok(inTok)} in / ${fmtTok(u.output_tokens)} out`;
+  });
+  const total = rev.cost_usd == null ? "" : ` · total ${fmtUsd(rev.cost_usd)} API-equivalent`;
+  return `${rev.mode === "deep" ? "Deep" : "Fast"}: ${parts.join(" + ")}${total}`;
+}
+
+// ---------- guidance ----------
+function readGuidance() {
+  const f = $("#guidance-form");
+  const g = {};
+  for (const box of f.querySelectorAll("input[type=checkbox]")) g[box.name] = box.checked;
+  g.free_text = f.elements.free_text.value;
+  return g;
+}
+function writeGuidance(g) {
+  const f = $("#guidance-form");
+  for (const box of f.querySelectorAll("input[type=checkbox]")) if (box.name in g) box.checked = !!g[box.name];
+  f.elements.free_text.value = g.free_text || "";
+}
+// "Fix spelling only" and "Regroup" contradict each other: checking one clears the other.
+$("#guidance-form").addEventListener("change", (e) => {
+  const other = { spelling_only: "regroup", regroup: "spelling_only" }[e.target.name];
+  if (other && e.target.checked) $("#guidance-form").elements[other].checked = false;
+});
+
+// ---------- source ----------
+const srcKey = () => `bp-unsent-source-${state.sessionId}`;
+function updateCount() {
+  const n = $("#source").value.length;
+  $("#source-count").textContent = `${n.toLocaleString()} chars`;
+}
+$("#source").addEventListener("input", () => {
+  updateCount();
+  // Unsent edits survive a reload. The server copy is only written when a pass runs.
+  localStorage.setItem(srcKey(), $("#source").value);
+});
+$("#mono").addEventListener("change", (e) => {
+  $("#source").classList.toggle("mono", e.target.checked);
+  localStorage.setItem("bp-mono", e.target.checked ? "1" : "");
+});
+
+// ---------- questions ----------
+function renderQuestions(rev) {
+  const box = $("#questions");
+  box.replaceChildren();
+  const qs = rev ? rev.questions : [];
+  const open = qs.filter((q) => q.answer == null);
+  $("#q-count").textContent = String(rev && rev.is_latest ? open.length : 0);
+  if (!qs.length) {
+    box.append(el("p", { className: "empty", textContent: "No open questions." }));
+    return;
+  }
+  const editable = rev.is_latest;
+  if (!editable) box.append(el("p", { className: "hint", textContent: "Questions of an older revision (read-only)." }));
+  for (const q of qs) {
+    const fs = el("fieldset", { className: "q", disabled: !editable });
+    fs.dataset.qid = q.id;
+    const legend = el("legend", { textContent: q.text });
+    if (q.stakes === "high") legend.append(el("span", { className: "stakes", textContent: "needs your answer" }));
+    fs.append(legend);
+    if (q.why) fs.append(el("p", { className: "why", textContent: q.why }));
+    const name = `q-${q.id}`;
+    // Pre-select: the saved answer, else the default for low-stakes questions only.
+    const chosen = q.answer ?? (q.stakes === "low" ? q.default : null);
+    let matched = false;
+    for (const opt of q.options) {
+      const radio = el("input", { type: "radio", name, value: opt, checked: chosen === opt });
+      matched ||= chosen === opt;
+      fs.append(el("label", {}, radio, opt));
+    }
+    const otherRadio = el("input", { type: "radio", name, value: "__other__", checked: chosen != null && !matched });
+    const otherText = el("input", { type: "text", placeholder: "Other…", value: chosen != null && !matched ? chosen : "" });
+    otherText.addEventListener("input", () => (otherRadio.checked = true));
+    fs.append(el("label", { className: "other" }, otherRadio, otherText));
+    box.append(fs);
+  }
+}
+function readAnswers() {
+  const out = {};
+  if (!state.current || !state.current.is_latest) return out;
+  for (const fs of document.querySelectorAll("#questions fieldset.q")) {
+    const picked = fs.querySelector("input[type=radio]:checked");
+    if (!picked) continue; // unanswered: a high-stakes question is never guessed
+    const value = picked.value === "__other__" ? fs.querySelector("input[type=text]").value.trim() : picked.value;
+    if (value) out[fs.dataset.qid] = value;
+  }
+  return out;
+}
+
+// ---------- result ----------
+function setTab(tab) {
+  state.tab = tab;
+  for (const b of document.querySelectorAll(".tabs [data-tab]")) b.setAttribute("aria-selected", String(b.dataset.tab === tab));
+  for (const p of document.querySelectorAll("[data-pane]")) p.hidden = p.dataset.pane !== tab;
+  if (tab === "diff") loadDiff();
+}
+for (const b of document.querySelectorAll(".tabs [data-tab]")) b.addEventListener("click", () => setTab(b.dataset.tab));
+
+async function loadDiff() {
+  const rev = state.current;
+  const pane = $("#diff");
+  if (!rev) return;
+  if (pane.dataset.rev === String(rev.id)) return;
+  pane.textContent = "Computing diff…";
+  try {
+    const d = await api("GET", `/api/revisions/${rev.id}/diff`);
+    pane.innerHTML = d.html; // escaped server-side
+    pane.prepend(
+      el("p", {
+        className: "diff-stats",
+        textContent: `Source → revision ${rev.number}: ${d.stats.deleted_words} words removed (struck through), ${d.stats.inserted_words} added. Check every removal.`,
+      }),
+    );
+    pane.dataset.rev = String(rev.id);
+  } catch (e) {
+    pane.textContent = `Diff failed: ${e.message}`;
+  }
+}
+
+function renderAudit(rev) {
+  const tabBtn = document.querySelector('[data-tab="audit"]');
+  const pane = $("#audit");
+  pane.replaceChildren();
+  const has = rev && (rev.audit || rev.audit_error);
+  tabBtn.hidden = !has;
+  if (!has) {
+    if (state.tab === "audit") setTab("rendered");
+    return;
+  }
+  if (rev.audit_error) {
+    pane.append(el("p", { className: "error", textContent: `The faithfulness check failed: ${rev.audit_error}` }));
+    tabBtn.textContent = "Audit (failed)";
+    return;
+  }
+  const items = rev.audit.items;
+  const n = (s) => items.filter((i) => i.status === s).length;
+  tabBtn.textContent = n("missing") ? `Audit (${n("missing")} missing)` : "Audit";
+  pane.append(
+    el("p", { className: "diff-stats", textContent: `${items.length} checked · ${n("kept")} kept · ${n("changed")} changed · ${n("missing")} missing. ${rev.audit.summary || ""}` }),
+  );
+  const table = el("table", { className: "audit-table" });
+  table.append(el("tr", {}, el("th", { textContent: "Status" }), el("th", { textContent: "Kind" }), el("th", { textContent: "In the source" }), el("th", { textContent: "In the draft / note" })));
+  const order = { missing: 0, changed: 1, kept: 2 };
+  for (const it of [...items].sort((a, b) => order[a.status] - order[b.status])) {
+    const note = [it.draft_excerpt, it.note].filter(Boolean).join(" · ");
+    table.append(
+      el("tr", {},
+        el("td", {}, el("span", { className: `status ${it.status}`, textContent: it.status })),
+        el("td", { textContent: it.kind }),
+        el("td", { textContent: it.source_excerpt }),
+        el("td", { textContent: note })),
+    );
+  }
+  pane.append(table);
+}
+
+function renderRevision(rev) {
+  state.current = rev;
+  $("#rendered").innerHTML = rev.html; // escaped server-side (raw HTML disabled)
+  $("#raw").textContent = rev.draft;
+  $("#diff").dataset.rev = "";
+  $("#pass-meta").textContent = passMeta(rev);
+  $("#restore").hidden = rev.is_latest;
+  $("#revisions").value = String(rev.id);
+
+  const ch = $("#changes");
+  ch.replaceChildren(...rev.changes.map((c) => el("li", { textContent: c })));
+  $("#changes-panel").hidden = !rev.changes.length;
+
+  const f = $("#findings");
+  f.replaceChildren(...rev.local_findings.map((x) => el("li", { textContent: `${x.kind}: ${x.excerpt}` })));
+  $("#f-count").textContent = String(rev.local_findings.length);
+  $("#findings-panel").hidden = !rev.local_findings.length;
+
+  renderQuestions(rev);
+  renderAudit(rev);
+  if (state.tab === "diff") loadDiff();
+}
+
+function renderRevisionList() {
+  const sel = $("#revisions");
+  sel.replaceChildren(
+    ...state.revisions
+      .slice()
+      .reverse()
+      .map((r) => {
+        const what = r.kind === "restore" ? "restored" : r.mode === "deep" ? "deep" : "fast";
+        const note = r.instruction ? ` · ${r.instruction.slice(0, 40)}` : "";
+        return el("option", { value: String(r.id), textContent: `r${r.number} · ${what}${note}` });
+      }),
+  );
+  sel.disabled = !state.revisions.length;
+}
+
+async function showRevision(id) {
+  try {
+    renderRevision(await api("GET", `/api/revisions/${id}`));
+  } catch (e) {
+    say(e.message, { error: true });
+  }
+}
+$("#revisions").addEventListener("change", (e) => showRevision(e.target.value));
+
+// ---------- session ----------
+async function loadSession() {
+  const s = await api("GET", `/api/sessions/${state.sessionId}`);
+  state.revisions = s.revisions;
+  state.latestId = s.latest_revision_id;
+  const unsent = localStorage.getItem(srcKey());
+  $("#source").value = unsent ?? s.source;
+  updateCount();
+  writeGuidance(s.guidance);
+  renderRevisionList();
+  if (s.latest_revision_id) await showRevision(s.latest_revision_id);
+}
+
+$("#session-select").addEventListener("change", (e) => (location.href = `/?session=${e.target.value}`));
+$("#new-session").addEventListener("click", async () => {
+  const s = await api("POST", "/api/sessions", {});
+  location.href = `/?session=${s.id}`;
+});
+
+// ---------- passes ----------
+function setBusy(on, label) {
+  state.busy = on;
+  for (const id of ["#send", "#deep", "#restore"]) $(id).disabled = on;
+  if (!on) return say("");
+  const t0 = Date.now();
+  const tick = () => state.busy && (say(`${label}… ${Math.round((Date.now() - t0) / 1000)} s`, { sticky: true }), setTimeout(tick, 1000));
+  tick();
+}
+
+async function runPass(mode) {
+  if (state.busy) return;
+  const source = $("#source").value;
+  if (!source.trim()) return say("Paste the source text first.", { error: true });
+  setBusy(true, mode === "deep" ? "Deep audit: rewriting, then checking faithfulness" : "Fast pass");
+  try {
+    const rev = await api("POST", `/api/sessions/${state.sessionId}/passes`, {
+      source,
+      guidance: readGuidance(),
+      instruction: $("#chat").value,
+      mode,
+      answers: readAnswers(),
+    });
+    localStorage.removeItem(srcKey());
+    $("#chat").value = "";
+    state.revisions.push({ id: rev.id, number: rev.number, kind: rev.kind, mode: rev.mode, instruction: rev.instruction });
+    state.latestId = rev.id;
+    renderRevisionList();
+    renderRevision(rev);
+    setBusy(false);
+    say(`Revision ${rev.number} ready.`);
+  } catch (e) {
+    setBusy(false);
+    say(e.message, { error: true });
+  }
+}
+$("#chat-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  runPass("fast");
+});
+$("#deep").addEventListener("click", () => runPass("deep"));
+$("#source").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) runPass("fast");
+});
+
+$("#restore").addEventListener("click", async () => {
+  if (!state.current || state.busy) return;
+  try {
+    const rev = await api("POST", `/api/revisions/${state.current.id}/restore`, {});
+    state.revisions.push({ id: rev.id, number: rev.number, kind: rev.kind, mode: rev.mode, instruction: "" });
+    renderRevisionList();
+    renderRevision(rev);
+    say(`Restored as revision ${rev.number}.`);
+  } catch (e) {
+    say(e.message, { error: true });
+  }
+});
+
+// ---------- copy / export ----------
+$("#copy").addEventListener("click", async () => {
+  if (!state.current) return say("Nothing to copy yet.");
+  try {
+    await navigator.clipboard.writeText(state.current.draft);
+  } catch {
+    const t = el("textarea", { value: state.current.draft });
+    document.body.append(t);
+    t.select();
+    document.execCommand("copy");
+    t.remove();
+  }
+  say(`Copied revision ${state.current.number} as Markdown.`);
+});
+$("#export").addEventListener("click", () => {
+  if (!state.current) return say("Nothing to export yet.");
+  location.href = `/api/revisions/${state.current.id}/export`;
+});
+
+// ---------- settings ----------
+$("#settings-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const body = Object.fromEntries(new FormData(e.target).entries());
+  try {
+    await api("PUT", "/api/settings", body);
+    $("#settings-menu").open = false;
+    say("Settings saved.");
+  } catch (err) {
+    say(err.message, { error: true });
+  }
+});
+
+// ---------- start ----------
+if (localStorage.getItem("bp-mono")) {
+  $("#mono").checked = true;
+  $("#source").classList.add("mono");
+}
+loadSession().catch((e) => say(e.message, { error: true }));

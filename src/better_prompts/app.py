@@ -1,0 +1,176 @@
+"""FastAPI app: one page plus a small JSON API.
+
+BOUNDARY (tests/test_app.py): the server binds to 127.0.0.1 only (cli.py), but a page on
+any website could still send requests to 127.0.0.1 from the owner's browser. So:
+- the Host header must be a loopback name (this blocks DNS rebinding);
+- an Origin header, when present, must be this very host (this blocks cross-site requests);
+- writes must be JSON (an HTML form cannot send JSON without a CORS preflight, which we
+  never grant).
+Endpoints are plain `def`, so FastAPI runs them in its thread pool and a long CLI pass
+does not block the page.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+
+from .checks import local_findings
+from .engine import Engine
+from .models import EngineError, Guidance
+from .service import restore_revision, run_pass
+from .store import Store
+from .views import diff_html, render_markdown
+
+HERE = Path(__file__).parent
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
+
+
+def create_app(*, store: Store, engine: Engine) -> FastAPI:
+    app = FastAPI(title="Better Prompts", docs_url=None, redoc_url=None, openapi_url=None)
+    app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
+    templates = Jinja2Templates(directory=HERE / "templates")
+
+    @app.middleware("http")
+    async def same_machine_only(request: Request, call_next):
+        host = request.headers.get("host", "")
+        hostname = host.rsplit(":", 1)[0] if not host.endswith("]") else host
+        if hostname.lower() not in LOOPBACK_HOSTS:
+            return JSONResponse({"detail": "Forbidden host"}, status_code=403)
+        origin = request.headers.get("origin")
+        if origin and origin != f"http://{host}":
+            return JSONResponse({"detail": "Forbidden origin"}, status_code=403)
+        if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+            ctype = request.headers.get("content-type", "")
+            if not ctype.startswith("application/json"):
+                return JSONResponse({"detail": "Send JSON"}, status_code=415)
+        return await call_next(request)
+
+    # --- helpers ---------------------------------------------------------------------
+
+    def revision_payload(rev_id: int) -> dict:
+        rev = store.get_revision(rev_id)
+        if not rev:
+            raise HTTPException(404, "No such revision")
+        source = store.get_source(rev["source_id"])["text"]
+        latest = store.latest_revision(rev["session_id"])
+        rev["html"] = render_markdown(rev["draft"])
+        rev["local_findings"] = local_findings(source, rev["draft"])
+        rev["is_latest"] = latest is not None and latest["id"] == rev["id"]
+        return rev
+
+    def need_session(session_id: int) -> None:
+        if not store.session_exists(session_id):
+            raise HTTPException(404, "No such session")
+
+    # --- page ------------------------------------------------------------------------
+
+    @app.get("/", response_class=HTMLResponse)
+    def index(request: Request, session: int | None = None):
+        if session is not None and not store.session_exists(session):
+            return RedirectResponse("/")
+        if session is None:
+            sessions = store.list_sessions()
+            session = sessions[0]["id"] if sessions else store.create_session()
+        return templates.TemplateResponse(
+            request,
+            "index.html",
+            {"session_id": session, "sessions": store.list_sessions(), "settings": store.get_settings()},
+        )
+
+    # --- sessions --------------------------------------------------------------------
+
+    @app.get("/api/sessions")
+    def sessions():
+        return store.list_sessions()
+
+    @app.post("/api/sessions", status_code=201)
+    def new_session():
+        return {"id": store.create_session()}
+
+    @app.get("/api/sessions/{session_id}")
+    def session_state(session_id: int):
+        need_session(session_id)
+        src = store.latest_source(session_id)
+        latest = store.latest_revision(session_id)
+        return {
+            "id": session_id,
+            "source": src["text"] if src else "",
+            "revisions": store.list_revisions(session_id),
+            "latest_revision_id": latest["id"] if latest else None,
+            "guidance": latest["guidance"] if latest else Guidance().to_dict(),
+            "total_cost_usd": store.session_cost(session_id),
+        }
+
+    @app.post("/api/sessions/{session_id}/passes", status_code=201)
+    def new_pass(session_id: int, body: dict = Body(...)):
+        need_session(session_id)
+        try:
+            answers = {int(k): str(v) for k, v in (body.get("answers") or {}).items()}
+            rid = run_pass(
+                store,
+                engine,
+                session_id=session_id,
+                source=str(body.get("source") or ""),
+                guidance=Guidance.from_dict(body.get("guidance")),
+                instruction=str(body.get("instruction") or ""),
+                mode=str(body.get("mode") or "fast"),
+                answers=answers,
+            )
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        except EngineError as e:
+            raise HTTPException(502, str(e)) from e
+        return revision_payload(rid)
+
+    # --- revisions -------------------------------------------------------------------
+
+    @app.get("/api/revisions/{rev_id}")
+    def revision(rev_id: int):
+        return revision_payload(rev_id)
+
+    @app.get("/api/revisions/{rev_id}/diff")
+    def revision_diff(rev_id: int):
+        rev = store.get_revision(rev_id)
+        if not rev:
+            raise HTTPException(404, "No such revision")
+        html, stats = diff_html(store.get_source(rev["source_id"])["text"], rev["draft"])
+        return {"html": html, "stats": stats}
+
+    @app.post("/api/revisions/{rev_id}/restore", status_code=201)
+    def restore(rev_id: int):
+        try:
+            return revision_payload(restore_revision(store, rev_id))
+        except LookupError as e:
+            raise HTTPException(404, str(e)) from e
+
+    @app.get("/api/revisions/{rev_id}/export")
+    def export(rev_id: int):
+        rev = store.get_revision(rev_id)
+        if not rev:
+            raise HTTPException(404, "No such revision")
+        name = f"better-prompt-s{rev['session_id']}-r{rev['number']}.md"
+        return Response(
+            rev["draft"].encode("utf-8"),
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{name}"'},
+        )
+
+    # --- settings --------------------------------------------------------------------
+
+    @app.get("/api/settings")
+    def get_settings():
+        return store.get_settings()
+
+    @app.put("/api/settings")
+    def put_settings(body: dict = Body(...)):
+        try:
+            return store.update_settings(body)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+
+    return app

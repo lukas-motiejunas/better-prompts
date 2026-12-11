@@ -1,0 +1,177 @@
+"""The web app: the page, the JSON API, and the whole loop driven through HTTP."""
+
+import re
+
+import pytest
+from fastapi.testclient import TestClient
+
+from better_prompts.app import create_app
+from better_prompts.engine import FakeEngine
+from better_prompts.models import EngineError
+from better_prompts.store import Store
+
+BASE = "http://127.0.0.1:8770"
+
+
+@pytest.fixture
+def fake():
+    return FakeEngine()
+
+
+@pytest.fixture
+def client(tmp_path, fake):
+    app = create_app(store=Store(tmp_path / "bp.sqlite3"), engine=fake)
+    return TestClient(app, base_url=BASE)
+
+
+def _session(client):
+    return client.post("/api/sessions", json={}).json()["id"]
+
+
+def _run(client, sid, **kw):
+    body = {"source": "teh reply", "guidance": {}, "instruction": "", "mode": "fast", "answers": {}}
+    body.update(kw)
+    return client.post(f"/api/sessions/{sid}/passes", json=body)
+
+
+# --- the page ------------------------------------------------------------------------
+
+
+def test_page_has_the_approved_layout(client):
+    html = client.get("/").text
+    for marker in ['id="source"', 'id="guidance"', 'id="result"', 'id="questions"',
+                   'data-tab="rendered"', 'data-tab="raw"', 'data-tab="diff"',
+                   'id="chat"', 'id="send"', 'id="deep"', 'id="copy"', 'id="export"',
+                   'id="revisions"', "API-equivalent"]:
+        assert marker in html, marker
+    for box in ["spelling_only", "regroup", "adapt_claude_code", "quotes_exact", "keep_attribution",
+                "free_text"]:
+        assert f'name="{box}"' in html, box
+
+
+def test_page_loads_nothing_from_the_network(client):
+    html = client.get("/").text
+    assert not re.search(r'(src|href)="(https?:)?//', html)
+    for asset in re.findall(r'(?:src|href)="(/static/[^"]+)"', html):
+        assert client.get(asset).status_code == 200, asset
+
+
+def test_page_opens_the_latest_session_or_creates_one(client):
+    client.get("/")
+    sessions = client.get("/api/sessions").json()
+    assert len(sessions) == 1
+    client.get("/")
+    assert len(client.get("/api/sessions").json()) == 1
+
+
+# --- the loop through the API ------------------------------------------------------
+
+
+def test_full_loop_pass_answer_repass_diff_restore_export(client, fake):
+    sid = _session(client)
+
+    r1 = _run(client, sid).json()
+    assert r1["number"] == 1 and r1["draft"].startswith("# Clean prompt")
+    assert "<h1>Clean prompt</h1>" in r1["html"]
+    q = r1["questions"][0]
+    assert q["text"] == "Who wrote the reply?" and q["default"] == "unknown"
+
+    r2 = _run(client, sid, answers={str(q["id"]): "Lukas"}, instruction="you missed the video").json()
+    assert r2["number"] == 2 and "Lukas" in r2["draft"] and "you missed the video" in r2["draft"]
+    assert r2["questions"] == []
+    assert len(fake.calls) == 2
+
+    diff = client.get(f"/api/revisions/{r2['id']}/diff").json()
+    assert "<ins>" in diff["html"] and diff["stats"]["inserted_words"] > 0
+
+    r3 = client.post(f"/api/revisions/{r1['id']}/restore", json={}).json()
+    assert r3["number"] == 3 and r3["draft"] == r1["draft"] and r3["kind"] == "restore"
+
+    state = client.get(f"/api/sessions/{sid}").json()
+    assert [r["number"] for r in state["revisions"]] == [1, 2, 3]
+    assert state["source"] == "teh reply"
+    assert state["latest_revision_id"] == r3["id"]
+
+    exp = client.get(f"/api/revisions/{r2['id']}/export")
+    assert exp.headers["content-type"].startswith("text/markdown")
+    assert "attachment" in exp.headers["content-disposition"] and ".md" in exp.headers["content-disposition"]
+    assert exp.content.decode("utf-8") == r2["draft"]
+
+
+def test_revision_reports_time_cost_and_local_findings(client):
+    sid = _session(client)
+    rev = _run(client, sid, source='Lukas: "keep the video part"').json()
+    call = rev["calls"][0]
+    assert {"wall_ms", "cli_duration_ms", "cost_usd", "usage", "model", "effort"} <= set(call)
+    assert rev["local_findings"] == []  # the fake keeps the source text verbatim
+
+
+def test_deep_pass_through_the_api_returns_the_audit(client):
+    sid = _session(client)
+    rev = _run(client, sid, source='A: "ship it"', mode="deep").json()
+    assert rev["mode"] == "deep" and rev["audit"]["items"][0]["status"] == "kept"
+    assert [c["kind"] for c in rev["calls"]] == ["rewrite", "audit"]
+
+
+def test_a_60k_character_source_round_trips(client):
+    sid = _session(client)
+    big = ("A long line of notes from Lukas and Rūta. " * 1500) + "THE END"
+    assert len(big) > 60_000
+    rev = _run(client, sid, source=big).json()
+    assert rev["draft"].endswith("THE END")
+    assert client.get(f"/api/sessions/{sid}").json()["source"] == big
+
+
+def test_rendered_html_of_a_hostile_draft_is_escaped(client, fake, monkeypatch):
+    sid = _session(client)
+    rev = _run(client, sid, source="<script>alert(1)</script>").json()
+    assert "<script>" not in rev["html"]
+
+
+# --- errors are messages, not stack traces --------------------------------------------
+
+
+def test_empty_source_is_a_400_with_a_message(client):
+    r = _run(client, _session(client), source="  ")
+    assert r.status_code == 400 and "empty" in r.json()["detail"]
+
+
+def test_engine_failure_is_a_502_with_the_cli_message(client, fake, monkeypatch):
+    monkeypatch.setattr(fake, "run_pass", lambda req: (_ for _ in ()).throw(EngineError("CLI says no")))
+    r = _run(client, _session(client))
+    assert r.status_code == 502 and "CLI says no" in r.json()["detail"]
+
+
+def test_unknown_session_and_revision_are_404(client):
+    assert _run(client, 999).status_code == 404
+    assert client.get("/api/revisions/999").status_code == 404
+    assert client.get("/api/revisions/999/export").status_code == 404
+
+
+# --- settings ------------------------------------------------------------------------
+
+
+def test_settings_round_trip_and_reject_bad_values(client):
+    assert client.get("/api/settings").json()["fast_model"] == "haiku"
+    assert client.put("/api/settings", json={"deep_model": "sonnet"}).json()["deep_model"] == "sonnet"
+    assert client.put("/api/settings", json={"fast_model": "--tools"}).status_code == 400
+
+
+# --- only this machine's own page may drive the app ------------------------------------
+
+
+def test_a_foreign_origin_cannot_run_a_pass(client):
+    sid = _session(client)
+    r = client.post(f"/api/sessions/{sid}/passes", headers={"Origin": "https://evil.example"},
+                    json={"source": "x", "mode": "fast"})
+    assert r.status_code == 403
+
+
+def test_a_foreign_host_header_is_refused(client):
+    assert client.get("/api/sessions", headers={"Host": "evil.example:8770"}).status_code == 403
+
+
+def test_writes_must_be_json(client):
+    sid = _session(client)
+    r = client.post(f"/api/sessions/{sid}/passes", data={"source": "x"})
+    assert r.status_code == 415
