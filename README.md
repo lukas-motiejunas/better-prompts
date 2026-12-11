@@ -33,22 +33,27 @@ Open <http://127.0.0.1:8770/>. Stop the server with `Ctrl+C`.
 | `--db data\better-prompts.sqlite3` | Where sessions, sources and revisions are stored (default: `data\` under the folder you start from). |
 | `--fake` | Use the built-in fake engine: no CLI calls and no cost. For trying the UI. |
 | `--max-budget-usd 0.50` | Passes `--max-budget-usd` to every CLI call, a per-call spending cap. |
-| `--timeout 600` | Seconds before a CLI call is killed. |
+| `--timeout 600` | Seconds before a CLI call is killed (with any processes it started). |
 
 ## The page
 
 ```
-┌ Better Prompts ────────────────── [Fast ▾] [Deep audit] ┐
+┌ Better Prompts [Session ▾] ────── [Fast ▾] [Deep audit] ┐
 │ SOURCE      │ GUIDANCE + QUESTIONS │ RESULT [Rendered|Raw|Diff|Audit|Rewrite] │
 │             │                      │ Style tells · [Rewrite for voice]        │
 ├─────────────┴──────────────────────┴──────────────────────────────────┤
-│ > instruction for the next pass…  [Send]  │  [Copy .md] [Export .md] │
+│ > instruction for the next pass…  [Send] [Cancel] │  [Copy .md] [Export .md] │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
 **Top bar**
 - **Session picker / New**: each session has its own sources and revisions. *New* starts
   an empty one; old sessions stay in the picker.
+- **Session ▾**: rename the session (leave the name empty to name it by its first source
+  line), or delete it. *Delete this session…* asks first. A deleted session leaves the
+  picker and can be restored from *Recently deleted* in the same menu **for 7 days**.
+  After that it can no longer be restored, but it is not erased from the database file:
+  the app never deletes sources or revisions.
 - **Fast ▾**: settings, namely the model and effort for Fast and for Deep. Defaults: Fast =
   `haiku` + `low`; Deep = `opus` + `high`.
 - **Deep audit**: runs a Deep pass (see below).
@@ -86,7 +91,8 @@ block from the source that the draft does not contain word-for-word.
 - *Rendered*: the Markdown preview (raw HTML in a draft is shown as text, never run).
 - *Raw*: the Markdown, selectable.
 - *Diff*: source → this revision, word by word. Struck-through text was removed and
-  highlighted text was added. Check every removal.
+  highlighted text was added. Check every removal. *Compare with* picks what to compare
+  against: the source (default) or any other revision of the session.
 - *Audit*: appears after a Deep pass (see below).
 - *Rewrite*: appears after a *Rewrite for voice* (see below).
 - *Revision*: every pass is a revision (r1, r2, …). Pick one to view it. *Restore* copies
@@ -97,7 +103,9 @@ block from the source that the draft does not contain word-for-word.
 
 **Chat bar**: type what to change ("you missed the part about the video", "move that up",
 "keep these words") and press **Send** (or `Ctrl+Enter` in the source). Empty Send just
-runs a pass. **Copy .md** copies the shown revision; **Export .md** downloads it.
+runs a pass. While a pass or a voice rewrite runs, **Cancel** appears next to Send: it stops
+that CLI process (by its process ID, with its children), keeps nothing from the run, and
+notes the cancel under the revision bar. One run per session at a time. **Copy .md** copies the shown revision; **Export .md** downloads it.
 
 A URL hash opens a tab directly: `http://127.0.0.1:8770/#diff`, `#raw`, `#audit`, `#rewrite`.
 
