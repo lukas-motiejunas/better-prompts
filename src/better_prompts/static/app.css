@@ -60,6 +60,7 @@ button {
 }
 button.secondary { background: var(--accent-soft); color: var(--text); }
 button.ghost { background: transparent; color: var(--text); border-color: var(--line); }
+button.danger { background: transparent; color: var(--warn); border-color: var(--warn); }
 button:hover { filter: brightness(1.06); }
 button:disabled { opacity: 0.55; cursor: progress; }
 button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible {

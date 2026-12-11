@@ -21,6 +21,7 @@ const state = {
   current: null, // the revision payload being viewed
   tab: "rendered",
   busy: false,
+  cancelling: false,
 };
 
 // ---------- HTTP ----------
@@ -32,7 +33,7 @@ async function api(method, url, body) {
   }
   const res = await fetch(url, opts);
   const data = res.headers.get("content-type")?.includes("json") ? await res.json() : null;
-  if (!res.ok) throw new Error((data && data.detail) || `${res.status} ${res.statusText}`);
+  if (!res.ok) throw Object.assign(new Error((data && data.detail) || `${res.status} ${res.statusText}`), { status: res.status });
   return data;
 }
 
@@ -342,8 +343,7 @@ $("#voice-form").addEventListener("submit", async (e) => {
     setTab("rewrite");
     say("Rewrite ready: review each hunk.");
   } catch (err) {
-    setBusy(false);
-    say(err.message, { error: true });
+    runFailed(err);
   }
 });
 
@@ -399,9 +399,49 @@ async function showRevision(id) {
 }
 $("#revisions").addEventListener("change", (e) => showRevision(e.target.value));
 
+// ---------- cancelled runs ----------
+function renderCancellations(list) {
+  const note = $("#cancelled-note");
+  note.hidden = !list.length;
+  if (!list.length) return;
+  const last = list[list.length - 1];
+  const what = last.kind === "rewrite" ? "voice rewrite" : `${last.mode === "deep" ? "Deep" : "Fast"} pass`;
+  const pids = last.killed_pids.length ? `PID ${last.killed_pids.join(", ")} stopped` : "stopped before its CLI call started";
+  const paid = last.cost_usd ? ` · ${fmtUsd(last.cost_usd)} spent on calls that had finished` : "";
+  note.textContent = `Cancelled runs in this session: ${list.length}. Latest: ${what} after ${fmtMs(last.wall_ms)}, ${pids}; nothing from it was kept${paid}.`;
+}
+async function refreshCancellations() {
+  try {
+    renderCancellations((await api("GET", `/api/sessions/${state.sessionId}`)).cancellations);
+  } catch {
+    /* the note is informational; the status line already said what happened */
+  }
+}
+
+// A failed run: a cancel is news, not an error.
+function runFailed(e) {
+  setBusy(false);
+  if (e.status === 409 && state.cancelling) {
+    say(e.message);
+    refreshCancellations();
+  } else say(e.message, { error: true });
+}
+
+$("#cancel").addEventListener("click", async () => {
+  if (!state.busy || state.cancelling) return;
+  state.cancelling = true;
+  $("#cancel").disabled = true;
+  try {
+    await api("POST", `/api/sessions/${state.sessionId}/cancel`, {});
+  } catch (e) {
+    say(e.message, { error: true }); // e.g. it finished just before the click
+  }
+});
+
 // ---------- session ----------
 async function loadSession() {
   const s = await api("GET", `/api/sessions/${state.sessionId}`);
+  renderCancellations(s.cancellations);
   state.revisions = s.revisions;
   state.latestId = s.latest_revision_id;
   const unsent = localStorage.getItem(srcKey());
@@ -421,7 +461,10 @@ $("#new-session").addEventListener("click", async () => {
 // ---------- passes ----------
 function setBusy(on, label) {
   state.busy = on;
+  state.cancelling = on ? false : state.cancelling;
   for (const id of ["#send", "#deep", "#restore", "#rewrite"]) $(id).disabled = on;
+  $("#cancel").hidden = !on;
+  $("#cancel").disabled = false;
   updateApply();
   if (!on) return say("");
   const t0 = Date.now();
@@ -451,8 +494,7 @@ async function runPass(mode) {
     setBusy(false);
     say(`Revision ${rev.number} ready.`);
   } catch (e) {
-    setBusy(false);
-    say(e.message, { error: true });
+    runFailed(e);
   }
 }
 $("#chat-form").addEventListener("submit", (e) => {

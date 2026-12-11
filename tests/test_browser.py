@@ -187,3 +187,47 @@ def test_tell_flags_and_the_voice_rewrite_with_per_hunk_approval(server):
         expect(page.locator("#rewrite-pane input[type=checkbox]")).to_have_count(0)
         browser.close()
     assert errors == []
+
+
+def _page(p, url, width=1280):
+    browser = p.chromium.launch(channel="msedge", headless=True)
+    page = browser.new_page(viewport={"width": width, "height": 900})
+    errors = []
+    page.on("console", lambda m: m.type == "error" and errors.append(m.text))
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.goto(url + "/")
+    return browser, page, errors
+
+
+def test_cancel_a_running_pass_in_the_page(server):
+    """The Cancel button appears only while a run is in flight; pressing it stops the run,
+    keeps no revision, says so calmly, and notes the cancelled run."""
+    url, fake = server
+    expect = sync_api.expect
+    with sync_api.sync_playwright() as p:
+        browser, page, errors = _page(p, url)
+        bad = []
+        page.on("response", lambda r: r.status >= 400 and bad.append((r.status, r.url)))
+        expect(page.locator("#cancel")).to_be_hidden()
+        page.fill("#source", SOURCE)
+        fake.delay_s = 30
+        page.click("#send")
+        expect(page.locator("#cancel")).to_be_visible()
+        expect(page.locator("#send")).to_be_disabled()
+        page.click("#cancel")
+        expect(page.locator("#status")).to_contain_text("Cancelled", timeout=10_000)
+        expect(page.locator("#status")).not_to_have_class("error")
+        expect(page.locator("#cancel")).to_be_hidden()
+        expect(page.locator("#send")).to_be_enabled()
+        expect(page.locator("#revisions option")).to_have_count(0)
+        expect(page.locator("#cancelled-note")).to_contain_text("Cancelled runs in this session: 1")
+        expect(page.locator("#cancelled-note")).to_contain_text("Fast pass")
+
+        # the session still works: the next pass goes through
+        fake.delay_s = 0
+        page.click("#send")
+        expect(page.locator("#revisions option")).to_have_count(1)
+        browser.close()
+    # the only failed request is the cancelled pass itself (409)
+    assert [s for s, u in bad] == [409] and bad[0][1].endswith("/passes")
+    assert errors == [] or all("409" in e for e in errors)

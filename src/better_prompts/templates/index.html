@@ -101,6 +101,7 @@
         <button type="button" id="restore" class="ghost" hidden title="Copy this draft into a new revision and continue from it">Restore</button>
         <span class="meta" id="pass-meta"></span>
       </div>
+      <p class="hint" id="cancelled-note" hidden></p>
       <p class="hint cost-note">Time and cost are read from the CLI's JSON. Cost is <strong>API-equivalent</strong> (what the tokens would cost on the API), not a bill.</p>
       <details class="panel" id="tells-panel" hidden>
         <summary><h3>Style tells <span class="badge" id="t-count">0</span></h3></summary>
@@ -126,6 +127,7 @@
       <label class="sr-only" for="chat">Instruction for the next pass</label>
       <input id="chat" autocomplete="off" placeholder="you missed the part about the video… (leave empty to just run a pass)">
       <button type="submit" id="send">Send</button>
+      <button type="button" id="cancel" class="danger" hidden title="Stop the running CLI call. Nothing from it is kept; the cancel is recorded">Cancel</button>
     </form>
     <div class="out">
       <button type="button" id="copy" class="ghost">Copy .md</button>

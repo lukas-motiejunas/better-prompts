@@ -7,7 +7,12 @@ any website could still send requests to 127.0.0.1 from the owner's browser. So:
 - writes must be JSON (an HTML form cannot send JSON without a CORS preflight, which we
   never grant).
 Endpoints are plain `def`, so FastAPI runs them in its thread pool and a long CLI pass
-does not block the page.
+does not block the page, nor the cancel request that stops it.
+
+CANCEL (running.py): each pass or voice rewrite registers a CallControl for its session.
+One run per session (a second gets 409). POST /api/sessions/{id}/cancel kills that run's CLI
+process by its exact PID; the run's request then answers 409 "Cancelled …" and the
+cancellation is stored. Nothing running: 409.
 """
 
 from __future__ import annotations
@@ -22,6 +27,7 @@ from fastapi.templating import Jinja2Templates
 from .checks import local_findings
 from .engine import Engine
 from .models import EngineError, Guidance
+from .running import Cancelled, RunRegistry
 from .hunks import hunks_of
 from .service import apply_rewrite, propose_rewrite, restore_revision, run_pass
 from .store import Store
@@ -36,6 +42,7 @@ def create_app(*, store: Store, engine: Engine) -> FastAPI:
     app = FastAPI(title="Better Prompts", docs_url=None, redoc_url=None, openapi_url=None)
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
     templates = Jinja2Templates(directory=HERE / "templates")
+    runs = RunRegistry()
 
     @app.middleware("http")
     async def same_machine_only(request: Request, call_next):
@@ -87,6 +94,25 @@ def create_app(*, store: Store, engine: Engine) -> FastAPI:
         if not store.session_exists(session_id):
             raise HTTPException(404, "No such session")
 
+    def run_registered(session_id: int, kind: str, mode: str, fn):
+        """Run `fn(control)` as the session's one cancellable run; map its outcomes to HTTP."""
+        try:
+            control = runs.begin(session_id, kind=kind, mode=mode)
+        except ValueError as e:
+            raise HTTPException(409, str(e)) from e
+        try:
+            return fn(control)
+        except Cancelled as e:
+            raise HTTPException(409, f"Cancelled. {e}") from e
+        except LookupError as e:
+            raise HTTPException(404, str(e)) from e
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        except EngineError as e:
+            raise HTTPException(502, str(e)) from e
+        finally:
+            runs.end(session_id, control)
+
     # --- page ------------------------------------------------------------------------
 
     @app.get("/", response_class=HTMLResponse)
@@ -124,27 +150,38 @@ def create_app(*, store: Store, engine: Engine) -> FastAPI:
             "latest_revision_id": latest["id"] if latest else None,
             "guidance": latest["guidance"] if latest else Guidance().to_dict(),
             "total_cost_usd": store.session_cost(session_id),
+            "running": (r.to_dict() if (r := runs.get(session_id)) else None),
+            "cancellations": store.list_cancellations(session_id),
         }
+
+    @app.post("/api/sessions/{session_id}/cancel")
+    def cancel(session_id: int):
+        need_session(session_id)
+        control = runs.get(session_id)
+        if control is None:
+            raise HTTPException(409, "Nothing is running in this session.")
+        pid = control.cancel()
+        return {"cancelled": True, "kind": control.kind, "mode": control.mode, "pid": pid}
 
     @app.post("/api/sessions/{session_id}/passes", status_code=201)
     def new_pass(session_id: int, body: dict = Body(...)):
         need_session(session_id)
         try:
             answers = {int(k): str(v) for k, v in (body.get("answers") or {}).items()}
-            rid = run_pass(
-                store,
-                engine,
-                session_id=session_id,
-                source=str(body.get("source") or ""),
-                guidance=Guidance.from_dict(body.get("guidance")),
-                instruction=str(body.get("instruction") or ""),
-                mode=str(body.get("mode") or "fast"),
-                answers=answers,
-            )
         except ValueError as e:
             raise HTTPException(400, str(e)) from e
-        except EngineError as e:
-            raise HTTPException(502, str(e)) from e
+        mode = str(body.get("mode") or "fast")
+        rid = run_registered(session_id, "pass", mode, lambda control: run_pass(
+            store,
+            engine,
+            session_id=session_id,
+            source=str(body.get("source") or ""),
+            guidance=Guidance.from_dict(body.get("guidance")),
+            instruction=str(body.get("instruction") or ""),
+            mode=mode,
+            answers=answers,
+            control=control,
+        ))
         return revision_payload(rid)
 
     # --- revisions -------------------------------------------------------------------
@@ -184,15 +221,14 @@ def create_app(*, store: Store, engine: Engine) -> FastAPI:
 
     @app.post("/api/revisions/{rev_id}/rewrites", status_code=201)
     def new_rewrite(rev_id: int, body: dict = Body(...)):
-        try:
-            rw_id = propose_rewrite(store, engine, revision_id=rev_id, mode=str(body.get("mode") or "fast"),
-                                    instruction=str(body.get("instruction") or ""))
-        except LookupError as e:
-            raise HTTPException(404, str(e)) from e
-        except ValueError as e:
-            raise HTTPException(400, str(e)) from e
-        except EngineError as e:
-            raise HTTPException(502, str(e)) from e
+        rev = store.get_revision(rev_id)
+        if not rev:
+            raise HTTPException(404, "No such revision")
+        mode = str(body.get("mode") or "fast")
+        rw_id = run_registered(rev["session_id"], "rewrite", mode, lambda control: propose_rewrite(
+            store, engine, revision_id=rev_id, mode=mode, instruction=str(body.get("instruction") or ""),
+            control=control,
+        ))
         return rewrite_payload(store.get_rewrite(rw_id))
 
     @app.get("/api/rewrites/{rw_id}")

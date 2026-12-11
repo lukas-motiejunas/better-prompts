@@ -245,3 +245,73 @@ def test_a_foreign_origin_cannot_rewrite_or_apply(client):
     evil = {"Origin": "https://evil.example"}
     assert client.post(f"/api/revisions/{base['id']}/rewrites", headers=evil, json={"mode": "fast"}).status_code == 403
     assert client.post("/api/rewrites/1/apply", headers=evil, json={"accepted": [1]}).status_code == 403
+
+
+# --- cancelling a running pass ------------------------------------------------------------
+
+
+def _wait(cond, timeout=10.0):
+    import time
+
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if cond():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def _in_thread(fn):
+    import threading
+
+    box = {}
+    th = threading.Thread(target=lambda: box.update(r=fn()), daemon=True)
+    th.start()
+    return th, box
+
+
+def test_cancel_a_running_pass_through_the_api(tmp_path):
+    client = TestClient(create_app(store=Store(tmp_path / "bp.sqlite3"), engine=FakeEngine(delay_s=30)), base_url=BASE)
+    sid = _session(client)
+    assert client.get(f"/api/sessions/{sid}").json()["running"] is None
+    th, box = _in_thread(lambda: _run(client, sid, mode="deep", instruction="go"))
+    assert _wait(lambda: client.get(f"/api/sessions/{sid}").json()["running"]), "the pass never showed as running"
+    running = client.get(f"/api/sessions/{sid}").json()["running"]
+    assert (running["kind"], running["mode"]) == ("pass", "deep")
+
+    # One run per session: a second pass is refused while the first runs.
+    assert _run(client, sid).status_code == 409
+    r = client.post(f"/api/sessions/{sid}/cancel", json={})
+    assert r.status_code == 200 and r.json()["cancelled"] is True
+    th.join(10)
+    assert not th.is_alive()
+    assert box["r"].status_code == 409 and "Cancelled" in box["r"].json()["detail"]
+
+    state = client.get(f"/api/sessions/{sid}").json()
+    assert state["running"] is None and state["revisions"] == []
+    (c,) = state["cancellations"]
+    assert (c["kind"], c["mode"], c["instruction"]) == ("pass", "deep", "go")
+    # Nothing left to cancel; the session works again.
+    assert client.post(f"/api/sessions/{sid}/cancel", json={}).status_code == 409
+
+
+def test_cancel_a_running_voice_rewrite(tmp_path):
+    slow = FakeEngine()
+    client = TestClient(create_app(store=Store(tmp_path / "bp.sqlite3"), engine=slow), base_url=BASE)
+    sid = _session(client)
+    rid = _run(client, sid).json()["id"]
+    slow.delay_s = 30
+    th, box = _in_thread(lambda: client.post(f"/api/revisions/{rid}/rewrites", json={"mode": "fast"}))
+    assert _wait(lambda: client.get(f"/api/sessions/{sid}").json()["running"])
+    assert client.post(f"/api/sessions/{sid}/cancel", json={}).status_code == 200
+    th.join(10)
+    assert box["r"].status_code == 409
+    assert client.get(f"/api/revisions/{rid}").json()["rewrite"] is None
+    assert [c["kind"] for c in client.get(f"/api/sessions/{sid}").json()["cancellations"]] == ["rewrite"]
+
+
+def test_a_foreign_origin_cannot_cancel(client):
+    sid = _session(client)
+    r = client.post(f"/api/sessions/{sid}/cancel", json={}, headers={"Origin": "http://evil.example"})
+    assert r.status_code == 403
+    assert client.post(f"/api/sessions/{sid}/cancel", content=b"x", headers={"Content-Type": "text/plain"}).status_code == 415
