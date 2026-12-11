@@ -146,6 +146,7 @@ function readAnswers() {
 // ---------- result ----------
 function setTab(tab) {
   state.tab = tab;
+  if (location.hash !== `#${tab}`) history.replaceState(null, "", `#${tab}`);
   for (const b of document.querySelectorAll(".tabs [data-tab]")) b.setAttribute("aria-selected", String(b.dataset.tab === tab));
   for (const p of document.querySelectorAll("[data-pane]")) p.hidden = p.dataset.pane !== tab;
   if (tab === "diff") loadDiff();
@@ -371,4 +372,12 @@ if (localStorage.getItem("bp-mono")) {
   $("#mono").checked = true;
   $("#source").classList.add("mono");
 }
-loadSession().catch((e) => say(e.message, { error: true }));
+// A URL hash (#raw, #diff, #audit) opens that tab once the revision is loaded.
+function tabFromHash() {
+  const btn = document.querySelector(`.tabs [data-tab="${location.hash.slice(1)}"]`);
+  if (btn && !btn.hidden) setTab(btn.dataset.tab);
+}
+window.addEventListener("hashchange", tabFromHash);
+loadSession()
+  .then(tabFromHash)
+  .catch((e) => say(e.message, { error: true }));

@@ -111,5 +111,13 @@ def test_the_whole_loop_in_a_real_browser(server, tmp_path):
 
         # the source pane still holds the original text
         expect(page.locator("#source")).to_have_value(SOURCE)
+
+        # a URL hash opens that tab (bookmarkable views, screenshots without clicks)
+        page.goto(url + "/#diff")
+        expect(page.locator('[data-tab="diff"]')).to_have_attribute("aria-selected", "true")
+        expect(page.locator("#diff ins").first).to_be_visible()
+        page.goto(url + "/#audit")
+        expect(page.locator('[data-tab="audit"]')).to_have_attribute("aria-selected", "true")
+        expect(page.locator("#audit .status").first).to_be_visible()
         browser.close()
     assert errors == []
