@@ -168,3 +168,19 @@ def test_the_next_pass_revises_the_applied_draft(store, fake):
                            accepted=[1, 3])
     run_pass(store, fake, session_id=sid, source=SOURCE, guidance=Guidance(), instruction="", mode="fast", answers={})
     assert fake.calls[-1].previous_draft == store.get_revision(new_id)["draft"]
+
+
+def test_open_questions_survive_an_applied_rewrite(store, fake):
+    """Seen in the real run's screenshot: r1's open high-stakes question vanished from the
+    page after the rewrite revision was applied. Unanswered questions carry over."""
+    sid, rid = _base(store, fake)
+    base_q = store.get_revision(rid)["questions"]
+    assert [q["answer"] for q in base_q] == [None]
+    new = store.get_revision(apply_rewrite(store, propose_rewrite(store, fake, revision_id=rid, mode="fast",
+                                                                  instruction=""), accepted=[1]))
+    assert [(q["text"], q["options"], q["default"], q["stakes"], q["answer"]) for q in new["questions"]] == [
+        (q["text"], q["options"], q["default"], q["stakes"], None) for q in base_q]
+    # and it can be answered on the new revision, feeding the next pass
+    run_pass(store, fake, session_id=sid, source=SOURCE, guidance=Guidance(), instruction="", mode="fast",
+             answers={new["questions"][0]["id"]: "Lukas"})
+    assert [(a.question, a.answer) for a in fake.calls[-1].answers] == [("Who wrote the reply?", "Lukas")]

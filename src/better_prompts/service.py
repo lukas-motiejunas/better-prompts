@@ -16,7 +16,8 @@ THE OPTIONAL VOICE REWRITE (tests/test_rewrite_service.py):
 - A proposal is not a revision. It stores the model's draft split into hunks, each with its
   meaning-gate reasons (meaning.py). Deep mode also asks Claude to judge the hunks the gate
   let through; a "changed" verdict, or a missing one, blocks that hunk too.
-- `apply_rewrite` builds ONE new revision from the accepted hunks only. It refuses blocked
+- `apply_rewrite` builds ONE new revision from the accepted hunks only, carrying over the
+  base revision's unanswered questions. It refuses blocked
   or unknown hunks, an empty choice, a second application, and a base that is no longer
   the latest revision. It makes no CLI call.
 """
@@ -28,7 +29,9 @@ from dataclasses import asdict
 from .engine import Engine
 from .hunks import align, apply_hunks, hunks_of
 from .meaning import meaning_check
-from .models import Answer, AuditRequest, EngineError, Guidance, MeaningAuditRequest, PassRequest, RewriteRequest
+from .models import (
+    Answer, AuditRequest, EngineError, Guidance, MeaningAuditRequest, PassRequest, Question, RewriteRequest,
+)
 from .store import Store
 from .tells import lint
 
@@ -226,5 +229,8 @@ def apply_rewrite(store: Store, rewrite_id: int, *, accepted: list[int]) -> int:
         session_id=base["session_id"], source_id=base["source_id"],
         draft=apply_hunks(rw["pieces"], chosen), changes=changes, guidance=base["guidance"],
         instruction=rw["instruction"], mode=rw["mode"], kind="rewrite", parent_id=base["id"],
-        questions=[], calls=[],
+        # Open questions stay open: a voice rewrite answers none of them.
+        questions=[Question(text=q["text"], options=q["options"], default=q["default"], stakes=q["stakes"],
+                            why=q["why"]) for q in base["questions"] if q["answer"] is None],
+        calls=[],
     ))
