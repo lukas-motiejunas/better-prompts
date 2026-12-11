@@ -51,9 +51,9 @@ class Recorder:
         self.stdout = cli_json() if stdout is None else stdout
         self.returncode, self.stderr, self.exc = returncode, stderr, exc
 
-    def __call__(self, argv, *, input, cwd, timeout):
+    def __call__(self, argv, *, input, cwd, timeout, env):
         self.calls.append(
-            {"argv": argv, "input": input, "cwd": cwd, "timeout": timeout,
+            {"argv": argv, "input": input, "cwd": cwd, "timeout": timeout, "env": env,
              "cwd_existed": os.path.isdir(cwd), "cwd_listing": os.listdir(cwd)}
         )
         if self.exc:
@@ -136,6 +136,31 @@ def test_runs_in_an_empty_temp_directory_that_is_removed_afterwards():
     assert call["cwd_existed"] and call["cwd_listing"] == []
     assert not os.path.exists(call["cwd"])
     assert Path(call["cwd"]).resolve() != Path.cwd().resolve()
+
+
+def test_the_child_does_not_inherit_a_parent_claude_code_session(monkeypatch):
+    """Started from a Claude Code terminal, the server inherits that session's variables.
+    They must not reach the pass (CLAUDE_EFFORT could override --effort; the messaging
+    socket/token would tie the pass to the outer session). Auth variables must survive."""
+    parent = {
+        "CLAUDECODE": "1", "CLAUDE_EFFORT": "max", "CLAUDE_PID": "123",
+        "CLAUDE_CODE_SESSION_ID": "s", "CLAUDE_CODE_CHILD_SESSION": "1", "CLAUDE_CODE_ENTRYPOINT": "cli",
+        "CLAUDE_CODE_MESSAGING_SOCKET": "x", "CLAUDE_CODE_MESSAGING_TOKEN": "t",
+        "ANTHROPIC_API_KEY": "k", "CLAUDE_CODE_OAUTH_TOKEN": "o", "CLAUDE_CONFIG_DIR": "c",
+        "CLAUDE_CODE_USE_BEDROCK": "1", "PATH": "p",
+    }
+    for k, v in parent.items():
+        monkeypatch.setenv(k, v)
+    r = Recorder()
+    engine(r).run_pass(req())
+    env = r.calls[0]["env"]
+    for gone in ["CLAUDECODE", "CLAUDE_EFFORT", "CLAUDE_PID", "CLAUDE_CODE_SESSION_ID",
+                 "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_ENTRYPOINT",
+                 "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN"]:
+        assert gone not in env, gone
+    for kept in ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR",
+                 "CLAUDE_CODE_USE_BEDROCK", "PATH"]:
+        assert env[kept] == parent[kept], kept
 
 
 # --- reading the CLI's JSON ------------------------------------------------------------

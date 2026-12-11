@@ -12,11 +12,14 @@ ClaudeCliEngine AXIOMS (each pinned by tests/test_engine.py):
 - The prompt (with the possibly 50k+ character source) goes through STDIN. Windows caps a
   command line at 32,767 characters, so the source must never be an argument.
 - The working directory is a fresh, empty temp directory, deleted afterwards.
+- The child gets the server's environment MINUS any outer Claude Code session's variables
+  (see child_env), so starting the server from a Claude Code terminal changes nothing.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -54,18 +57,39 @@ class Engine(Protocol):
     def run_audit(self, req: AuditRequest) -> AuditResult: ...
 
 
-# A runner executes argv with `input` on stdin in `cwd`, returning (returncode, stdout, stderr).
-# It raises TimeoutError on timeout. Injected in tests; the default uses subprocess.
+# A runner executes argv with `input` on stdin in `cwd` with `env`, returning
+# (returncode, stdout, stderr). It raises TimeoutError on timeout. Injected in tests.
 Runner = Callable[..., tuple[int, str, str]]
 
+# Variables a running Claude Code session sets for its own children. Inherited by a pass,
+# they could override our flags (CLAUDE_EFFORT) or tie the pass to the outer session
+# (messaging socket/token, session ids). Auth and provider variables (ANTHROPIC_API_KEY,
+# CLAUDE_CODE_OAUTH_TOKEN, CLAUDE_CODE_USE_BEDROCK, CLAUDE_CONFIG_DIR, ...) are kept.
+# Names observed on 2026-12-11 inside Claude Code 2.1.345.
+_SESSION_VARS = {"CLAUDECODE", "CLAUDE_EFFORT", "CLAUDE_PID", "CLAUDE_CODE_ENTRYPOINT",
+                 "CLAUDE_CODE_EXECPATH", "CLAUDE_CODE_SESSION_ATTENDED",
+                 "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS"}
+_SESSION_PREFIXES = ("CLAUDE_CODE_SESSION", "CLAUDE_CODE_CHILD_", "CLAUDE_CODE_MESSAGING_")
 
-def subprocess_runner(argv: list[str], *, input: str, cwd: str, timeout: float) -> tuple[int, str, str]:
+
+def child_env() -> dict[str, str]:
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if k.upper() not in _SESSION_VARS and not k.upper().startswith(_SESSION_PREFIXES)
+    }
+
+
+def subprocess_runner(
+    argv: list[str], *, input: str, cwd: str, timeout: float, env: dict[str, str]
+) -> tuple[int, str, str]:
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     try:
         p = subprocess.run(
             argv,
             input=input,
             cwd=cwd,
+            env=env,
             timeout=timeout,
             capture_output=True,
             text=True,
@@ -145,7 +169,9 @@ class ClaudeCliEngine:
         started = time.perf_counter()
         with tempfile.TemporaryDirectory(prefix="better-prompts-") as empty_cwd:
             try:
-                code, stdout, stderr = self.runner(argv, input=prompt, cwd=empty_cwd, timeout=self.timeout_s)
+                code, stdout, stderr = self.runner(
+                    argv, input=prompt, cwd=empty_cwd, timeout=self.timeout_s, env=child_env()
+                )
             except TimeoutError as e:
                 raise EngineError(f"Claude CLI timed out after {self.timeout_s:.0f}s") from e
         wall_ms = int((time.perf_counter() - started) * 1000)
