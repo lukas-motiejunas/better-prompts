@@ -1,8 +1,9 @@
 // Better Prompts page logic. Vanilla JS, no build step, no network beyond this server.
 //
-// SAFETY: questions, changes and audit rows come from the model, so they are written with
-// textContent only. innerHTML is used only for server-rendered HTML that the server has
-// already escaped (the Markdown preview with raw HTML off, and the diff).
+// SAFETY: questions, changes, audit rows, tell excerpts and rewrite reasons come from the
+// model or the draft, so they are written with textContent only. innerHTML is used only for
+// server-rendered HTML that the server has already escaped (the Markdown preview with raw
+// HTML off, the diff, and each rewrite hunk's diff).
 "use strict";
 
 const $ = (sel) => document.querySelector(sel);
@@ -51,6 +52,7 @@ const fmtTok = (n) => (n == null ? "?" : n >= 1000 ? `${(n / 1000).toFixed(1)}k`
 
 function passMeta(rev) {
   if (rev.kind === "restore") return `Restored from an earlier revision · no CLI call`;
+  if (rev.kind === "rewrite") return `Rewrite for voice: the hunks you accepted · no CLI call here (the proposal's cost is in the Rewrite tab of the revision it rewrote)`;
   const parts = rev.calls.map((c) => {
     const u = c.usage || {};
     const inTok = (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
@@ -213,6 +215,137 @@ function renderAudit(rev) {
   pane.append(table);
 }
 
+// ---------- style tells (flag only) ----------
+function renderTells(rev) {
+  const tells = rev.tells || [];
+  $("#tells").replaceChildren(
+    ...tells.map((t) =>
+      el("li", {},
+        el("span", { className: "loc", textContent: `line ${t.line}, col ${t.col}` }),
+        " · ",
+        el("strong", { textContent: t.label }),
+        " · ",
+        el("q", { textContent: t.excerpt }),
+        el("div", { className: "why", textContent: t.why })),
+    ),
+  );
+  $("#t-count").textContent = String(tells.length);
+  $("#tells-panel").hidden = !tells.length;
+  $("#tells-panel").open = window.matchMedia("(min-width: 901px)").matches;
+  $("#voice-form").hidden = !rev.is_latest; // only the latest draft can be rewritten
+}
+
+// ---------- the voice rewrite: review hunk by hunk ----------
+const revisionNumber = (id) => (state.revisions.find((r) => r.id === id) || {}).number ?? "?";
+
+function updateApply() {
+  const btn = $("#apply-rewrite");
+  if (!btn) return;
+  const n = document.querySelectorAll("#rewrite-pane input[data-hunk]:checked").length;
+  btn.textContent = `Apply accepted (${n})`;
+  btn.disabled = state.busy || n === 0;
+}
+
+function renderRewrite(rev) {
+  const tabBtn = document.querySelector('[data-tab="rewrite"]');
+  const pane = $("#rewrite-pane");
+  pane.replaceChildren();
+  const rw = rev.rewrite;
+  tabBtn.hidden = !rw;
+  if (!rw) {
+    if (state.tab === "rewrite") setTab("rendered");
+    return;
+  }
+  const blocked = rw.hunks.filter((h) => h.blocked.length).length;
+  const allowed = rw.hunks.length - blocked;
+  const applied = rw.applied;
+  const accepted = new Set(applied ? applied.accepted : []);
+  const editable = !applied && rev.is_latest;
+  tabBtn.textContent = editable && allowed ? `Rewrite (${allowed} to review)` : "Rewrite";
+
+  const calls = rw.calls.map((c) => `${c.kind} ${c.model}/${c.effort} · ${fmtMs(c.wall_ms)} · ${fmtUsd(c.cost_usd)}`).join(" + ");
+  pane.append(
+    el("p", {
+      className: "diff-stats",
+      textContent: `Rewrite for voice (${rw.mode === "deep" ? "with the Deep check" : "Fast"}): ${rw.hunks.length} changed hunks, ${blocked} blocked by the meaning check · ${calls}`,
+    }),
+  );
+  if (rw.audit_error) pane.append(el("p", { className: "error", textContent: `The meaning audit failed: ${rw.audit_error}. The deterministic checks still apply.` }));
+  else if (rw.audit && rw.audit.summary) pane.append(el("p", { className: "hint", textContent: `Audit: ${rw.audit.summary}` }));
+  if (applied) pane.append(el("p", { className: "applied", textContent: `Applied as revision ${revisionNumber(applied.revision_id)} (accepted: ${applied.accepted.join(", ")}).` }));
+  else if (!rev.is_latest) pane.append(el("p", { className: "hint", textContent: "Not applied. A newer revision exists, so this proposal is read-only." }));
+  if (!rw.hunks.length) pane.append(el("p", { className: "empty", textContent: "The rewrite changed nothing." }));
+
+  for (const h of rw.hunks) {
+    const isBlocked = h.blocked.length > 0;
+    const head = el("header", {}, el("strong", { textContent: `Hunk ${h.id}` }));
+    if (isBlocked) head.append(el("span", { className: "status missing", textContent: "blocked" }));
+    else if (applied) {
+      const ok = accepted.has(h.id);
+      head.append(el("span", { className: `status ${ok ? "kept" : "changed"}`, textContent: ok ? "accepted" : "rejected" }));
+    } else if (editable) {
+      const box = el("input", { type: "checkbox" });
+      box.dataset.hunk = String(h.id);
+      box.addEventListener("change", updateApply);
+      head.append(el("label", { className: "accept" }, box, "Accept"));
+    }
+    const diff = el("div", { className: "hunk-diff" });
+    diff.innerHTML = h.diff_html; // escaped server-side
+    const card = el("article", { className: isBlocked ? "hunk blocked" : "hunk" }, head, diff);
+    if (isBlocked) {
+      card.append(el("ul", { className: "reasons" }, ...h.blocked.map((r) => el("li", {}, el("strong", { textContent: r.check }), `: ${r.why}`))));
+    } else if (h.audit) {
+      card.append(el("p", { className: "hint", textContent: `Audit: ${h.audit}` }));
+    }
+    pane.append(card);
+  }
+
+  if (editable && allowed) {
+    const all = el("button", { type: "button", className: "ghost", textContent: "Accept all allowed" });
+    all.addEventListener("click", () => {
+      for (const b of pane.querySelectorAll("input[data-hunk]")) b.checked = true;
+      updateApply();
+    });
+    const apply = el("button", { type: "button", id: "apply-rewrite", textContent: "Apply accepted (0)", disabled: true });
+    apply.addEventListener("click", () => applyRewrite(rw.id));
+    pane.append(el("div", { className: "apply-bar" }, all, apply, el("span", { className: "hint", textContent: "Only accepted hunks go into the new revision. Nothing is accepted until you tick it." })));
+  }
+}
+
+async function applyRewrite(rewriteId) {
+  if (state.busy) return;
+  const ids = [...document.querySelectorAll("#rewrite-pane input[data-hunk]:checked")].map((b) => Number(b.dataset.hunk));
+  try {
+    const rev = await api("POST", `/api/rewrites/${rewriteId}/apply`, { accepted: ids });
+    state.revisions.push({ id: rev.id, number: rev.number, kind: rev.kind, mode: rev.mode, instruction: rev.instruction });
+    state.latestId = rev.id;
+    renderRevisionList();
+    renderRevision(rev);
+    setTab("rendered");
+    say(`Revision ${rev.number} ready, with ${ids.length} accepted hunk${ids.length === 1 ? "" : "s"}.`);
+  } catch (e) {
+    say(e.message, { error: true });
+  }
+}
+
+$("#voice-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (state.busy || !state.current) return;
+  const deep = $("#rewrite-deep").checked;
+  setBusy(true, deep ? "Rewrite for voice, then the meaning audit" : "Rewrite for voice");
+  try {
+    await api("POST", `/api/revisions/${state.current.id}/rewrites`, { mode: deep ? "deep" : "fast", instruction: $("#voice-note").value });
+    const rev = await api("GET", `/api/revisions/${state.current.id}`);
+    setBusy(false);
+    renderRevision(rev);
+    setTab("rewrite");
+    say("Rewrite ready: review each hunk.");
+  } catch (err) {
+    setBusy(false);
+    say(err.message, { error: true });
+  }
+});
+
 function renderRevision(rev) {
   state.current = rev;
   $("#rendered").innerHTML = rev.html; // escaped server-side (raw HTML disabled)
@@ -236,6 +369,8 @@ function renderRevision(rev) {
 
   renderQuestions(rev);
   renderAudit(rev);
+  renderTells(rev);
+  renderRewrite(rev);
   if (state.tab === "diff") loadDiff();
 }
 
@@ -246,7 +381,7 @@ function renderRevisionList() {
       .slice()
       .reverse()
       .map((r) => {
-        const what = r.kind === "restore" ? "restored" : r.mode === "deep" ? "deep" : "fast";
+        const what = r.kind === "restore" ? "restored" : r.kind === "rewrite" ? "voice" : r.mode === "deep" ? "deep" : "fast";
         const note = r.instruction ? ` · ${r.instruction.slice(0, 40)}` : "";
         return el("option", { value: String(r.id), textContent: `r${r.number} · ${what}${note}` });
       }),
@@ -285,7 +420,8 @@ $("#new-session").addEventListener("click", async () => {
 // ---------- passes ----------
 function setBusy(on, label) {
   state.busy = on;
-  for (const id of ["#send", "#deep", "#restore"]) $(id).disabled = on;
+  for (const id of ["#send", "#deep", "#restore", "#rewrite"]) $(id).disabled = on;
+  updateApply();
   if (!on) return say("");
   const t0 = Date.now();
   const tick = () => state.busy && (say(`${label}… ${Math.round((Date.now() - t0) / 1000)} s`, { sticky: true }), setTimeout(tick, 1000));

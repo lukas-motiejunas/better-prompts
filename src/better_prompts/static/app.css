@@ -226,8 +226,8 @@ input, select, textarea {
   overflow-wrap: anywhere;
   line-height: 1.55;
 }
-#diff del { background: var(--del-bg); color: var(--del-fg); text-decoration: line-through; }
-#diff ins { background: var(--ins-bg); color: var(--ins-fg); text-decoration: none; }
+#diff del, .hunk-diff del { background: var(--del-bg); color: var(--del-fg); text-decoration: line-through; }
+#diff ins, .hunk-diff ins { background: var(--ins-bg); color: var(--ins-fg); text-decoration: none; }
 .diff-stats { font-family: var(--sans); color: var(--muted); font-size: 0.82rem; margin: 0 0 0.5rem; }
 .audit-table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
 .audit-table th, .audit-table td { text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); padding: 0.35rem 0.4rem; }
@@ -273,6 +273,27 @@ details.panel[open] summary { margin-bottom: 0.4rem; }
 #status.error { background: var(--warn); color: #fff; }
 
 /* --- narrow screens: stack, let the page scroll --- */
+/* Style tells and the voice rewrite (flag first; change only what the owner accepts). */
+#tells li { margin-bottom: 0.35rem; }
+#tells .loc { color: var(--muted); font-family: var(--mono); font-size: 0.78rem; }
+#tells .why { color: var(--muted); font-size: 0.8rem; }
+.voice-bar { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; margin: 0.6rem 0; }
+#voice-note {
+  flex: 1 1 14rem; min-width: 0; padding: 0.35rem 0.55rem;
+  border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel);
+}
+.hunk { border: 1px solid var(--line); border-radius: var(--radius); padding: 0.5rem 0.75rem; margin: 0 0 0.6rem; background: var(--panel); }
+.hunk.blocked { border-color: var(--warn); border-left-width: 4px; }
+.hunk header { display: flex; gap: 0.6rem; align-items: center; margin-bottom: 0.3rem; font-size: 0.88rem; }
+.hunk .accept { margin-left: auto; display: flex; gap: 0.35rem; align-items: center; cursor: pointer; font-weight: 600; }
+.hunk-diff { white-space: pre-wrap; font-family: var(--mono); font-size: 0.86rem; overflow-wrap: anywhere; }
+.reasons { color: var(--warn); font-size: 0.85rem; margin: 0.4rem 0 0; padding-left: 1.1rem; }
+.applied { font-weight: 600; }
+.apply-bar {
+  display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap;
+  position: sticky; bottom: 0; background: var(--bg); padding: 0.5rem 0;
+}
+
 @media (max-width: 900px) {
   body { display: block; }
   .topbar { flex-wrap: wrap; }

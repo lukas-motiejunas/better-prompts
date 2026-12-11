@@ -121,3 +121,69 @@ def test_the_whole_loop_in_a_real_browser(server, tmp_path):
         expect(page.locator("#audit .status").first).to_be_visible()
         browser.close()
     assert errors == []
+
+
+VOICE_SOURCE = "It's worth noting that we leverage the cache. You must fix it. The problem is the cache."
+
+
+def test_tell_flags_and_the_voice_rewrite_with_per_hunk_approval(server):
+    """Flags shown in the Result panel; Rewrite for voice (Deep) proposes 3 hunks: one fine,
+    one blocked by the gate (must -> should), one blocked by the audit (problem -> obstacle).
+    Only the accepted hunk lands in the new revision."""
+    from better_prompts.models import MeaningAuditRequest, RewriteRequest
+
+    url, fake = server
+    expect = sync_api.expect
+    with sync_api.sync_playwright() as p:
+        browser = p.chromium.launch(channel="msedge", headless=True)
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
+        errors = []
+        page.on("console", lambda m: m.type == "error" and errors.append(m.text))
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.on("response", lambda r: r.status >= 400 and errors.append(f"{r.status} {r.url}"))
+        page.goto(url + "/")
+        page.fill("#source", VOICE_SOURCE)
+        page.click("#send")
+        expect(page.locator("#revisions option")).to_have_count(1)
+
+        # the flags: location, label, why; nothing has been rewritten
+        tells = page.locator("#tells li")
+        expect(tells.filter(has_text="Corporate word")).to_have_count(1)
+        expect(tells.filter(has_text="Corporate word")).to_contain_text("line 3, col")
+        expect(tells.filter(has_text="Corporate word")).to_contain_text("leverage")
+        expect(page.locator('[data-tab="rewrite"]')).to_be_hidden()
+        assert not any(isinstance(c, RewriteRequest) for c in fake.calls)
+
+        # opt-in: Rewrite for voice with the Deep check
+        page.check("#rewrite-deep")
+        page.fill("#voice-note", "first person")
+        page.click("#rewrite")
+        expect(page.locator('[data-tab="rewrite"]')).to_have_attribute("aria-selected", "true")
+        expect(page.locator("#rewrite-pane .hunk")).to_have_count(3)
+        blocked = page.locator("#rewrite-pane .hunk.blocked")
+        expect(blocked).to_have_count(2)
+        expect(blocked.nth(0)).to_contain_text("certainty")
+        expect(blocked.nth(1)).to_contain_text("Claude audit")
+        expect(blocked.locator("input[type=checkbox]")).to_have_count(0)  # a blocked hunk cannot be accepted
+        assert isinstance(fake.calls[-1], MeaningAuditRequest)
+        assert [c for c in fake.calls if isinstance(c, RewriteRequest)][0].instruction == "first person"
+
+        # nothing is accepted by default; accept hunk 1 and apply
+        expect(page.locator("#apply-rewrite")).to_be_disabled()
+        page.locator('#rewrite-pane input[data-hunk="1"]').check()
+        expect(page.locator("#apply-rewrite")).to_be_enabled()
+        page.click("#apply-rewrite")
+        expect(page.locator("#revisions option")).to_have_count(2)
+        expect(page.locator("#revisions option").first).to_have_text("r2 · voice · first person")
+        page.click('[data-tab="raw"]')
+        expect(page.locator("#raw")).to_contain_text("We use the cache.")
+        expect(page.locator("#raw")).to_contain_text("You must fix it.")
+        expect(page.locator("#raw")).to_contain_text("The problem is the cache.")
+
+        # the base revision shows its proposal as applied, read-only
+        page.locator("#revisions").select_option(label="r1 · fast")
+        page.click('[data-tab="rewrite"]')
+        expect(page.locator("#rewrite-pane")).to_contain_text("Applied as revision 2")
+        expect(page.locator("#rewrite-pane input[type=checkbox]")).to_have_count(0)
+        browser.close()
+    assert errors == []

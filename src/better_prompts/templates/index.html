@@ -93,6 +93,7 @@
           <button type="button" role="tab" data-tab="raw" aria-selected="false">Raw</button>
           <button type="button" role="tab" data-tab="diff" aria-selected="false">Diff</button>
           <button type="button" role="tab" data-tab="audit" aria-selected="false" hidden>Audit</button>
+          <button type="button" role="tab" data-tab="rewrite" aria-selected="false" hidden>Rewrite</button>
         </div>
       </div>
       <div class="rev-bar">
@@ -101,10 +102,22 @@
         <span class="meta" id="pass-meta"></span>
       </div>
       <p class="hint cost-note">Time and cost are read from the CLI's JSON. Cost is <strong>API-equivalent</strong> (what the tokens would cost on the API), not a bill.</p>
+      <details class="panel" id="tells-panel" hidden>
+        <summary><h3>Style tells <span class="badge" id="t-count">0</span></h3></summary>
+        <p class="hint">Flagged on this machine, never changed by themselves. <em>Rewrite for voice</em> proposes fixes, and you accept them hunk by hunk.</p>
+        <ul id="tells"></ul>
+      </details>
+      <form class="voice-bar" id="voice-form">
+        <button type="submit" id="rewrite" class="secondary" title="Ask Claude for a clearer version in your voice. Every change is checked for meaning and waits for your approval">Rewrite for voice</button>
+        <label class="toggle" title="Also ask Claude to judge each change for meaning (a second call)"><input type="checkbox" id="rewrite-deep"> Deep check</label>
+        <label class="sr-only" for="voice-note">Voice note</label>
+        <input id="voice-note" autocomplete="off" placeholder="Voice note (optional): first person, British spelling…">
+      </form>
       <div class="pane" data-pane="rendered" id="rendered"><p class="empty">Paste a source, set the guidance, then press Send.</p></div>
       <pre class="pane" data-pane="raw" id="raw" hidden></pre>
       <div class="pane" data-pane="diff" id="diff" hidden></div>
       <div class="pane" data-pane="audit" id="audit" hidden></div>
+      <div class="pane" data-pane="rewrite" id="rewrite-pane" hidden></div>
     </section>
   </main>
 
