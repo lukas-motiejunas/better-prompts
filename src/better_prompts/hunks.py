@@ -5,10 +5,14 @@ AXIOMS (tests/test_hunks.py):
   run of changed units, so any mix of accepted and rejected hunks yields whole sentences.
 - `segments(t)` rejoins to `t` exactly, and `align(a, b)` is lossless: accepting no hunk
   gives `a` byte for byte, accepting all gives `b`.
-- When a changed run has as many sentences before as after, the sentences are paired one
-  to one (one hunk each), so a rewrite of three sentences can be judged sentence by
-  sentence. ASSUMED: equal counts mean the model rewrote sentence by sentence. With
-  unequal counts (a split or a merge) the whole run is one hunk.
+- Inside a changed run, old and new sentences are ALIGNED: each old sentence is matched to
+  the new sentence(s) it became, allowing splits (1 -> 2 or 3), merges (2 or 3 -> 1),
+  plain rewrites (1 -> 1), and pure insertions or deletions. The alignment maximises the
+  number of words the groups share (a small dynamic programme), and each changed group is
+  one hunk. So a rewrite that splits two of five sentences still gives five hunks.
+  (Recorded: before this, the second real run produced one all-or-nothing hunk.)
+- Above _ALIGN_LIMIT sentence pairs in one run, the alignment would be slow, so the run
+  falls back to one-to-one pairing when the counts match, else one hunk.
 - Pieces are stored as-is with the proposal, so applying later does not depend on this
   module's splitting rules staying the same.
 
@@ -22,6 +26,10 @@ import difflib
 import re
 
 _FENCE = re.compile(r"^\s*```")
+_WORDS = re.compile(r"\w+")
+_ALIGN_LIMIT = 2_500  # old sentences x new sentences in one changed run
+# (old count, new count) of one aligned group. 1-1 first, so ties prefer it.
+_MOVES = ((1, 1), (1, 2), (2, 1), (1, 3), (3, 1), (1, 0), (0, 1))
 _SENT_END = re.compile(r"[.!?]+[\"')\]’”]*[ \t]+")
 
 
@@ -54,6 +62,46 @@ def segments(text: str) -> list[str]:
     return out
 
 
+def _shared_words(a: list[str], b: list[str]) -> int:
+    if not a or not b:
+        return 0
+    return sum(m.size for m in difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks())
+
+
+def _align_run(old: list[str], new: list[str]) -> list[tuple[list[str], list[str]]]:
+    """Group a changed run of sentences into (old group, new group) pairs, in order."""
+    n, m = len(old), len(new)
+    if n * m > _ALIGN_LIMIT:
+        return list(zip(([o] for o in old), ([w] for w in new))) if n == m else [(old, new)]
+    ow = [_WORDS.findall(x.lower()) for x in old]
+    nw = [_WORDS.findall(x.lower()) for x in new]
+    NEG = float("-inf")
+    best = [[NEG] * (m + 1) for _ in range(n + 1)]
+    back: list[list[tuple[int, int] | None]] = [[None] * (m + 1) for _ in range(n + 1)]
+    best[0][0] = 0.0
+    for i in range(n + 1):
+        for j in range(m + 1):
+            if best[i][j] == NEG:
+                continue
+            for di, dj in _MOVES:
+                ii, jj = i + di, j + dj
+                if ii > n or jj > m:
+                    continue
+                a = [w for k in range(i, ii) for w in ow[k]]
+                b = [w for k in range(j, jj) for w in nw[k]]
+                # Shared words, minus a tiny cost for anything but 1-1, so ties pair up.
+                score = best[i][j] + _shared_words(a, b) - (0 if (di, dj) == (1, 1) else 0.001)
+                if score > best[ii][jj]:
+                    best[ii][jj], back[ii][jj] = score, (di, dj)
+    groups = []
+    i, j = n, m
+    while i or j:
+        di, dj = back[i][j]
+        groups.append((old[i - di : i], new[j - dj : j]))
+        i, j = i - di, j - dj
+    return groups[::-1]
+
+
 def align(before: str, after: str) -> list[dict]:
     """Pieces: {"equal": text} or {"id": n, "before": text, "after": text}, ids from 1."""
     a, b = segments(before), segments(after)
@@ -68,9 +116,12 @@ def align(before: str, after: str) -> list[dict]:
     for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
         if op == "equal":
             pieces.append({"equal": "".join(a[i1:i2])})
-        elif op == "replace" and i2 - i1 == j2 - j1:
-            for old, new in zip(a[i1:i2], b[j1:j2]):
-                hunk([old], [new])
+        elif op == "replace":
+            for old, new in _align_run(a[i1:i2], b[j1:j2]):
+                if "".join(old) == "".join(new):
+                    pieces.append({"equal": "".join(old)})
+                else:
+                    hunk(old, new)
         else:
             hunk(a[i1:i2], b[j1:j2])
     return pieces

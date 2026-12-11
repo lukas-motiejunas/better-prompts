@@ -85,3 +85,34 @@ def test_any_subset_of_hunks_rejoins_cleanly_on_random_edits():
         assert apply_hunks(pieces, set()) == a
         assert apply_hunks(pieces, set(ids)) == b
         assert ids == list(range(1, len(ids) + 1))
+
+
+def test_split_sentences_align_to_their_source_sentence_one_hunk_each():
+    """Recorded by the second real run (STATUS.md, 2026-12-11): the model split 2 of 5
+    sentences, and the whole paragraph became ONE hunk, so per-hunk approval was
+    all-or-nothing. Each old sentence now aligns to the new sentence(s) it became."""
+    old = ("Lukas wants it under 90 seconds — not as a nice-to-have, but as a hard limit — so we must not "
+           "block the queue. It's not a speed problem, it's a scheduling problem. Broadly speaking, the "
+           "pipeline is robust. Rūta said \"keep the ffmpeg line\", and the command `ffmpeg -ss 5` should stay. "
+           "It's worth noting that it fails within 10 seconds.\n")
+    new = ("Lukas wants it under 90 seconds. That is a hard limit, not a nice-to-have, so we must not block "
+           "the queue. This is a scheduling problem, not a speed problem. The pipeline is solid. Rūta said "
+           "\"keep the ffmpeg line\". The command `ffmpeg -ss 5` should stay. It fails within 10 seconds.\n")
+    pieces = align(old, new)
+    pairs = [(h["before"].strip(), h["after"].strip()) for h in hunks_of(pieces)]
+    assert [b[:20] for b, _ in pairs] == ["Lukas wants it under", "It's not a speed pro", "Broadly speaking, th",
+                                          "Rūta said \"keep the ", "It's worth noting th"]
+    assert pairs[0][1].startswith("Lukas wants it under 90 seconds. That is a hard limit")
+    assert pairs[3][1] == "Rūta said \"keep the ffmpeg line\". The command `ffmpeg -ss 5` should stay."
+    assert apply_hunks(pieces, {3}) == old.replace("Broadly speaking, the pipeline is robust.", "The pipeline is solid.")
+
+
+def test_a_merge_next_to_a_rewrite_still_splits_into_two_hunks():
+    old = "We ship Friday. It is safe. Tests pass. Docs are done.\n"
+    new = "We ship on Friday. It is safe because tests pass. Docs are finished.\n"
+    hs = hunks_of(align(old, new))
+    assert [(h["before"], h["after"]) for h in hs] == [
+        ("We ship Friday. ", "We ship on Friday. "),
+        ("It is safe. Tests pass. ", "It is safe because tests pass. "),
+        ("Docs are done.\n", "Docs are finished.\n"),
+    ]
