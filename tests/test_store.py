@@ -161,3 +161,36 @@ def test_session_cost_includes_rewrite_calls(store):
     base = _rev(store, sid, src, calls=[CallStats("rewrite", "haiku", "low", 1, cost_usd=0.5)])
     _rewrite(store, base)
     assert store.session_cost(sid) == pytest.approx(0.75)
+
+
+# --- cancelled runs -------------------------------------------------------------------------
+
+
+def _cancel(store, sid, **kw):
+    base = dict(session_id=sid, kind="pass", mode="deep", instruction="go", source_id=None, revision_id=None,
+                killed_pids=[4242], calls=[CallStats("rewrite", "opus", "high", 900, cost_usd=0.07)], wall_ms=1500)
+    base.update(kw)
+    return store.add_cancellation(**base)
+
+
+def test_a_cancelled_run_is_recorded_with_its_pids_and_paid_calls(store):
+    sid = store.create_session()
+    src = store.add_source(sid, "x")
+    _cancel(store, sid, source_id=src)
+    (c,) = store.list_cancellations(sid)
+    assert (c["kind"], c["mode"], c["instruction"], c["source_id"]) == ("pass", "deep", "go", src)
+    assert c["killed_pids"] == [4242] and c["wall_ms"] == 1500
+    assert c["calls"][0]["kind"] == "rewrite" and c["cost_usd"] == pytest.approx(0.07)
+    assert store.list_cancellations(store.create_session()) == []
+    # The finished call cost money, so the session total counts it.
+    assert store.session_cost(sid) == pytest.approx(0.07)
+
+
+def test_cancellations_are_append_only(store):
+    sid = store.create_session()
+    _cancel(store, sid)
+    with store._lock:
+        with pytest.raises(sqlite3.DatabaseError, match="append-only"):
+            store._db.execute("UPDATE cancellations SET mode = 'fast'")
+        with pytest.raises(sqlite3.DatabaseError, match="append-only"):
+            store._db.execute("DELETE FROM cancellations")

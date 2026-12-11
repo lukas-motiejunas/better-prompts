@@ -8,6 +8,10 @@ RULES (tests/test_service.py):
   question takes its default (the UI shows it pre-selected). An unanswered high-stakes one
   is never guessed: it is simply not sent, so the model keeps the point open.
 - Every answer given so far in the session is sent with each pass (latest answer wins).
+- A cancelled pass (running.Cancelled, raised when the owner cancels) creates no revision.
+  It is stored as a cancellation, with the calls that had already finished (they cost
+  money), and the exception propagates. A failed Deep audit's EngineError handler does not
+  catch it: a pass cancelled during its audit keeps no revision either.
 - The draft goes to the engine only as data: `previous_draft` to revise, or the audited
   `draft`. It is never sent as an instruction or as the source.
 
@@ -16,6 +20,7 @@ THE OPTIONAL VOICE REWRITE (tests/test_rewrite_service.py):
 - A proposal is not a revision. It stores the model's draft split into hunks, each with its
   meaning-gate reasons (meaning.py). Deep mode also asks Claude to judge the hunks the gate
   let through; a "changed" verdict, or a missing one, blocks that hunk too.
+- A cancelled proposal stores no rewrite, only a cancellation (kind 'rewrite').
 - `apply_rewrite` builds ONE new revision from the accepted hunks only, carrying over the
   base revision's unanswered questions. It refuses blocked
   or unknown hunks, an empty choice, a second application, and a base that is no longer
@@ -24,14 +29,17 @@ THE OPTIONAL VOICE REWRITE (tests/test_rewrite_service.py):
 
 from __future__ import annotations
 
+import time
 from dataclasses import asdict
 
 from .engine import Engine
 from .hunks import align, apply_hunks, hunks_of
 from .meaning import meaning_check
 from .models import (
-    Answer, AuditRequest, EngineError, Guidance, MeaningAuditRequest, PassRequest, Question, RewriteRequest,
+    Answer, AuditRequest, CallStats, EngineError, Guidance, MeaningAuditRequest, PassRequest, Question,
+    RewriteRequest,
 )
+from .running import CallControl, Cancelled
 from .store import Store
 from .tells import lint
 
@@ -48,6 +56,7 @@ def run_pass(
     instruction: str,
     mode: str,
     answers: dict[int, str],
+    control: CallControl | None = None,
 ) -> int:
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}")
@@ -73,26 +82,31 @@ def run_pass(
     settings = store.get_settings()
     model, effort = settings[f"{mode}_model"], settings[f"{mode}_effort"]
     source_id = store.add_source(session_id, source)
-    result = engine.run_pass(
-        PassRequest(
-            source=source,
-            guidance=guidance,
-            model=model,
-            effort=effort,
-            instruction=instruction,
-            previous_draft=latest["draft"] if latest else None,
-            answers=tuple(Answer(q, a) for q, a in store.answered_questions(session_id)),
-        )
-    )
-    calls = [result.stats]
+    calls: list[CallStats] = []
     audit = audit_error = None
-    if mode == "deep":
-        try:
-            a = engine.run_audit(AuditRequest(source=source, draft=result.draft, model=model, effort=effort))
-            audit = {"summary": a.summary, "items": [asdict(i) for i in a.items]}
-            calls.append(a.stats)
-        except EngineError as e:
-            audit_error = str(e)
+    with _recording_a_cancel(store, control, calls, session_id=session_id, kind="pass", mode=mode,
+                             instruction=instruction, source_id=source_id, revision_id=None):
+        result = engine.run_pass(
+            PassRequest(
+                source=source,
+                guidance=guidance,
+                model=model,
+                effort=effort,
+                instruction=instruction,
+                previous_draft=latest["draft"] if latest else None,
+                answers=tuple(Answer(q, a) for q, a in store.answered_questions(session_id)),
+            ),
+            control=control,
+        )
+        calls.append(result.stats)
+        if mode == "deep":
+            try:
+                a = engine.run_audit(AuditRequest(source=source, draft=result.draft, model=model, effort=effort),
+                                     control=control)
+                audit = {"summary": a.summary, "items": [asdict(i) for i in a.items]}
+                calls.append(a.stats)
+            except EngineError as e:  # running.Cancelled is not an EngineError: it is not swallowed here
+                audit_error = str(e)
 
     return store.add_revision(
         session_id=session_id,
@@ -109,6 +123,25 @@ def run_pass(
         audit=audit,
         audit_error=audit_error,
     )
+
+
+class _recording_a_cancel:
+    """Around a run's engine calls: if the owner cancels, store the cancellation (with the
+    calls that had finished, as they cost money) and let `Cancelled` propagate."""
+
+    def __init__(self, store: Store, control: CallControl | None, calls: list[CallStats], **record):
+        self.store, self.control, self.calls, self.record = store, control, calls, record
+
+    def __enter__(self):
+        self.started = time.perf_counter()
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is not None and issubclass(exc_type, Cancelled):
+            self.store.add_cancellation(
+                **self.record, calls=self.calls, wall_ms=int((time.perf_counter() - self.started) * 1000),
+                killed_pids=list(self.control.killed) if self.control else [],
+            )
+        return False
 
 
 def restore_revision(store: Store, revision_id: int) -> int:
@@ -146,16 +179,26 @@ def _latest_or_refuse(store: Store, revision_id: int) -> dict:
     return rev
 
 
-def propose_rewrite(store: Store, engine: Engine, *, revision_id: int, mode: str, instruction: str) -> int:
+def propose_rewrite(store: Store, engine: Engine, *, revision_id: int, mode: str, instruction: str,
+                    control: CallControl | None = None) -> int:
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}")
     rev = _latest_or_refuse(store, revision_id)
     settings = store.get_settings()
     model, effort = settings[f"{mode}_model"], settings[f"{mode}_effort"]
     tells = [t.to_dict() for t in lint(rev["draft"])]
+    calls: list[CallStats] = []
+    with _recording_a_cancel(store, control, calls, session_id=rev["session_id"], kind="rewrite", mode=mode,
+                             instruction=instruction, source_id=None, revision_id=rev["id"]):
+        return _propose(store, engine, rev, mode, instruction, model, effort, tells, calls, control)
+
+
+def _propose(store, engine, rev, mode, instruction, model, effort, tells, calls, control) -> int:
     result = engine.run_rewrite(
-        RewriteRequest(draft=rev["draft"], tells=tuple(tells), model=model, effort=effort, instruction=instruction)
+        RewriteRequest(draft=rev["draft"], tells=tuple(tells), model=model, effort=effort, instruction=instruction),
+        control=control,
     )
+    calls.append(result.stats)
 
     pieces = align(rev["draft"], result.draft)
     hunks = hunks_of(pieces)
@@ -163,7 +206,6 @@ def propose_rewrite(store: Store, engine: Engine, *, revision_id: int, mode: str
     for h in hunks:
         h["blocked"] = meaning_check(h["before"], h["after"], context=names_context)
 
-    calls = [result.stats]
     audit = audit_error = None
     if mode == "deep":
         open_hunks = [h for h in hunks if not h["blocked"]]
@@ -174,7 +216,7 @@ def propose_rewrite(store: Store, engine: Engine, *, revision_id: int, mode: str
                 a = engine.run_meaning_audit(MeaningAuditRequest(
                     hunks=tuple({"id": h["id"], "before": h["before"], "after": h["after"]} for h in open_hunks),
                     model=model, effort=effort,
-                ))
+                ), control=control)
                 calls.append(a.stats)
                 verdicts = {v.hunk: v for v in a.verdicts}
                 for h in open_hunks:
@@ -186,7 +228,7 @@ def propose_rewrite(store: Store, engine: Engine, *, revision_id: int, mode: str
                     else:
                         h["audit"] = v.reason or "same meaning"
                 audit = {"summary": a.summary}
-            except EngineError as e:
+            except EngineError as e:  # not running.Cancelled: that propagates
                 # ASSUMED: a failed audit does not block the hunks (the gate still has); the
                 # page shows the failure next to them, and the owner can run Deep again.
                 audit_error = str(e)

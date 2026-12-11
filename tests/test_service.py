@@ -50,7 +50,7 @@ def test_deep_pass_uses_deep_settings_and_audits_the_new_draft_against_the_sourc
 
 
 def test_a_failed_audit_still_keeps_the_revision_and_says_why(store, fake, monkeypatch):
-    def boom(req):
+    def boom(req, control=None):
         raise EngineError("audit exploded")
 
     monkeypatch.setattr(fake, "run_audit", boom)
@@ -60,7 +60,7 @@ def test_a_failed_audit_still_keeps_the_revision_and_says_why(store, fake, monke
 
 
 def test_a_failed_rewrite_creates_no_revision(store, fake, monkeypatch):
-    monkeypatch.setattr(fake, "run_pass", lambda req: (_ for _ in ()).throw(EngineError("down")))
+    monkeypatch.setattr(fake, "run_pass", lambda req, control=None: (_ for _ in ()).throw(EngineError("down")))
     sid = store.create_session()
     with pytest.raises(EngineError):
         _pass(store, fake, sid)

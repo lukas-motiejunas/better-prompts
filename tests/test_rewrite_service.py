@@ -90,7 +90,7 @@ def test_deep_makes_no_audit_call_when_the_gate_blocked_everything(store, fake):
 
 
 def test_a_failed_audit_keeps_the_proposal_and_says_why(store, fake, monkeypatch):
-    monkeypatch.setattr(fake, "run_meaning_audit", lambda req: (_ for _ in ()).throw(EngineError("judge down")))
+    monkeypatch.setattr(fake, "run_meaning_audit", lambda req, control=None: (_ for _ in ()).throw(EngineError("judge down")))
     _, rid = _base(store, fake)
     rw = store.get_rewrite(propose_rewrite(store, fake, revision_id=rid, mode="deep", instruction=""))
     assert "judge down" in rw["audit_error"]
@@ -100,8 +100,8 @@ def test_a_failed_audit_keeps_the_proposal_and_says_why(store, fake, monkeypatch
 def test_a_hunk_without_a_verdict_is_blocked(store, fake, monkeypatch):
     real = fake.run_meaning_audit
 
-    def drop_last(req):
-        res = real(req)
+    def drop_last(req, control=None):
+        res = real(req, control)
         return res.__class__(verdicts=res.verdicts[:-1], summary=res.summary, stats=res.stats)
 
     monkeypatch.setattr(fake, "run_meaning_audit", drop_last)
@@ -155,7 +155,7 @@ def test_a_proposal_applies_once_and_only_onto_the_latest_revision(store, fake):
 
 
 def test_a_failed_rewrite_stores_nothing(store, fake, monkeypatch):
-    monkeypatch.setattr(fake, "run_rewrite", lambda req: (_ for _ in ()).throw(EngineError("down")))
+    monkeypatch.setattr(fake, "run_rewrite", lambda req, control=None: (_ for _ in ()).throw(EngineError("down")))
     _, rid = _base(store, fake)
     with pytest.raises(EngineError):
         propose_rewrite(store, fake, revision_id=rid, mode="fast", instruction="")

@@ -137,7 +137,7 @@ def test_empty_source_is_a_400_with_a_message(client):
 
 
 def test_engine_failure_is_a_502_with_the_cli_message(client, fake, monkeypatch):
-    monkeypatch.setattr(fake, "run_pass", lambda req: (_ for _ in ()).throw(EngineError("CLI says no")))
+    monkeypatch.setattr(fake, "run_pass", lambda req, control=None: (_ for _ in ()).throw(EngineError("CLI says no")))
     r = _run(client, _session(client))
     assert r.status_code == 502 and "CLI says no" in r.json()["detail"]
 
@@ -226,7 +226,7 @@ def test_rewrite_errors_are_messages(client, fake, monkeypatch):
     assert client.post(f"/api/revisions/{base['id']}/rewrites", json={"mode": "turbo"}).status_code == 400
     assert client.post("/api/rewrites/1/apply", json={"accepted": "1"}).status_code == 400
     assert client.post("/api/rewrites/1/apply", json={"accepted": [True]}).status_code == 400
-    monkeypatch.setattr(fake, "run_rewrite", lambda req: (_ for _ in ()).throw(EngineError("CLI says no")))
+    monkeypatch.setattr(fake, "run_rewrite", lambda req, control=None: (_ for _ in ()).throw(EngineError("CLI says no")))
     r = client.post(f"/api/revisions/{base['id']}/rewrites", json={"mode": "fast"})
     assert r.status_code == 502 and "CLI says no" in r.json()["detail"]
 

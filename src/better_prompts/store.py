@@ -1,7 +1,7 @@
 """SQLite storage for sessions, sources, revisions, questions, answers, CLI calls and settings.
 
-AXIOM: sources, revisions, questions, calls, rewrites and rewrite_applications are
-append-only. Triggers make the
+AXIOM: sources, revisions, questions, calls, rewrites, rewrite_applications and
+cancellations are append-only. Triggers make the
 database ABORT any UPDATE or DELETE on them, so the source is never overwritten and every
 revision is kept even if application code someday tries otherwise. Only `answers`
 (the owner may change an answer), `settings` and session titles are mutable.
@@ -21,7 +21,8 @@ from pathlib import Path
 
 from .models import CallStats, Question
 
-APPEND_ONLY = ("sources", "revisions", "questions", "calls", "rewrites", "rewrite_applications")
+APPEND_ONLY = ("sources", "revisions", "questions", "calls", "rewrites", "rewrite_applications",
+               "cancellations")
 
 DEFAULT_SETTINGS = {
     "fast_model": "haiku",
@@ -112,11 +113,35 @@ CREATE TABLE IF NOT EXISTS rewrite_applications (
     accepted_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+-- A pass or voice rewrite the owner cancelled. It made no revision and no proposal; the
+-- calls that had FINISHED before the cancel (a Deep rewrite before its audit) cost money and
+-- are kept here. The killed call's own cost is unknown: the CLI died before reporting it.
+CREATE TABLE IF NOT EXISTS cancellations (
+    id INTEGER PRIMARY KEY,
+    session_id INTEGER NOT NULL REFERENCES sessions(id),
+    kind TEXT NOT NULL,              -- 'pass' | 'rewrite'
+    mode TEXT NOT NULL,              -- 'fast' | 'deep'
+    instruction TEXT NOT NULL,
+    source_id INTEGER REFERENCES sources(id),       -- a pass: the source it was sent
+    revision_id INTEGER REFERENCES revisions(id),   -- a rewrite: the draft it was rewriting
+    killed_pids_json TEXT NOT NULL,  -- the CLI process(es) stopped, by exact PID
+    calls_json TEXT NOT NULL,
+    wall_ms INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
 """
+
+
+def _calls_json(calls: list[CallStats]) -> str:
+    return json.dumps([
+        {"kind": c.kind, "model": c.model, "effort": c.effort, "wall_ms": c.wall_ms,
+         "cli_duration_ms": c.cli_duration_ms, "cost_usd": c.cost_usd, "usage": c.usage}
+        for c in calls
+    ])
 
 
 def _now() -> str:
@@ -187,7 +212,10 @@ class Store:
                    JOIN revisions r ON r.id = w.revision_id WHERE r.session_id = ?""",
                 (session_id,),
             ).fetchall()
-        extra = sum(c.get("cost_usd") or 0 for w in rewrites for c in json.loads(w["calls_json"]))
+            cancelled = self._db.execute(
+                "SELECT calls_json FROM cancellations WHERE session_id = ?", (session_id,)
+            ).fetchall()
+        extra = sum(c.get("cost_usd") or 0 for w in [*rewrites, *cancelled] for c in json.loads(w["calls_json"]))
         return float(row[0]) + extra
 
     # --- sources ----------------------------------------------------------------------
@@ -329,11 +357,7 @@ class Store:
     def add_rewrite(self, *, revision_id: int, mode: str, instruction: str, tells: list[dict],
                     proposed: str, changes: list[str], pieces: list[dict], calls: list[CallStats],
                     audit: dict | None, audit_error: str | None) -> int:
-        calls_json = json.dumps([
-            {"kind": c.kind, "model": c.model, "effort": c.effort, "wall_ms": c.wall_ms,
-             "cli_duration_ms": c.cli_duration_ms, "cost_usd": c.cost_usd, "usage": c.usage}
-            for c in calls
-        ])
+        calls_json = _calls_json(calls)
         with self._lock, self._db:
             return self._db.execute(
                 """INSERT INTO rewrites (revision_id, mode, instruction, tells_json, proposed, changes_json,
@@ -390,6 +414,34 @@ class Store:
                 (rewrite_id, rid, json.dumps(sorted(accepted)), _now()),
             )
             return rid
+
+    # --- cancelled runs ------------------------------------------------------------------
+
+    def add_cancellation(self, *, session_id: int, kind: str, mode: str, instruction: str,
+                         source_id: int | None, revision_id: int | None, killed_pids: list[int],
+                         calls: list[CallStats], wall_ms: int) -> int:
+        with self._lock, self._db:
+            return self._db.execute(
+                """INSERT INTO cancellations (session_id, kind, mode, instruction, source_id, revision_id,
+                       killed_pids_json, calls_json, wall_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (session_id, kind, mode, instruction, source_id, revision_id, json.dumps(killed_pids),
+                 _calls_json(calls), wall_ms, _now()),
+            ).lastrowid
+
+    def list_cancellations(self, session_id: int) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM cancellations WHERE session_id = ? ORDER BY id", (session_id,)
+            ).fetchall()
+        out = []
+        for r in rows:
+            c = dict(r)
+            c["killed_pids"] = json.loads(c.pop("killed_pids_json"))
+            c["calls"] = json.loads(c.pop("calls_json"))
+            costs = [x["cost_usd"] for x in c["calls"] if x["cost_usd"] is not None]
+            c["cost_usd"] = sum(costs) if costs else None
+            out.append(c)
+        return out
 
     # --- answers ----------------------------------------------------------------------
 
