@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.remember/
+# Local data: the SQLite database holds the owner's private prompts.
+data/
+*.sqlite3
+# Scratch output of the end-to-end check (screenshots are kept in docs/).
+.e2e/
+
+# scrub: personal/tool state, untracked by `scrub git` (files stay on disk)
+.claude/settings.local.json
+.claude/**/*.local.*
+CLAUDE.local.md
+.superpowers/
