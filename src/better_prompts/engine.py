@@ -62,21 +62,26 @@ from .prompting import (
     parse_pass_payload,
     parse_rewrite_payload,
 )
+from .running import CallControl, Cancelled, kill_tree
 
 
 class Engine(Protocol):
-    def run_pass(self, req: PassRequest) -> PassResult: ...
+    # `control` (optional) lets another request cancel the run: see running.py. A cancelled
+    # control makes no further CLI call and raises running.Cancelled.
+    def run_pass(self, req: PassRequest, control: CallControl | None = None) -> PassResult: ...
 
-    def run_audit(self, req: AuditRequest) -> AuditResult: ...
+    def run_audit(self, req: AuditRequest, control: CallControl | None = None) -> AuditResult: ...
 
     # The optional voice rewrite (on request only): one call each.
-    def run_rewrite(self, req: RewriteRequest) -> RewriteResult: ...
+    def run_rewrite(self, req: RewriteRequest, control: CallControl | None = None) -> RewriteResult: ...
 
-    def run_meaning_audit(self, req: MeaningAuditRequest) -> MeaningAuditResult: ...
+    def run_meaning_audit(self, req: MeaningAuditRequest,
+                          control: CallControl | None = None) -> MeaningAuditResult: ...
 
 
 # A runner executes argv with `input` on stdin in `cwd` with `env`, returning
-# (returncode, stdout, stderr). It raises TimeoutError on timeout. Injected in tests.
+# (returncode, stdout, stderr). It raises TimeoutError on timeout, and running.Cancelled
+# when `control` was cancelled while it ran. Injected in tests.
 Runner = Callable[..., tuple[int, str, str]]
 
 # Variables a running Claude Code session sets for its own children. Inherited by a pass,
@@ -99,25 +104,50 @@ def child_env() -> dict[str, str]:
 
 
 def subprocess_runner(
-    argv: list[str], *, input: str, cwd: str, timeout: float, env: dict[str, str]
+    argv: list[str], *, input: str, cwd: str, timeout: float, env: dict[str, str] | None,
+    control: CallControl | None = None,
 ) -> tuple[int, str, str]:
-    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    """Run one CLI call. Its PID is attached to `control`, so a cancel can kill exactly it.
+
+    A timeout or a cancel kills the whole tree (running.kill_tree), not just the child: with
+    subprocess.run's timeout, a grandchild kept the stdout pipe open, so on Windows the call
+    hung until that orphan exited (tests/test_running.py measured it).
+    """
+    win = sys.platform == "win32"
+    p = subprocess.Popen(
+        argv,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=cwd,
+        env=env,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=subprocess.CREATE_NO_WINDOW if win else 0,
+        start_new_session=not win,  # POSIX: its own process group, so kill_tree reaches children
+    )
+    if control is not None:
+        control.attach(p.pid)  # kills it at once if the cancel came first
     try:
-        p = subprocess.run(
-            argv,
-            input=input,
-            cwd=cwd,
-            env=env,
-            timeout=timeout,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=flags,
-        )
-    except subprocess.TimeoutExpired as e:  # subprocess.run has already killed the child
+        stdout, stderr = p.communicate(input, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        kill_tree(p.pid)
+        _reap(p)
         raise TimeoutError(str(e)) from e
-    return p.returncode, p.stdout, p.stderr
+    finally:
+        if control is not None:
+            control.detach(p.pid)
+    if control is not None and control.cancelled:
+        raise Cancelled(f"Cancelled by you; the CLI process (PID {p.pid}) and its children were stopped.")
+    return p.returncode, stdout, stderr
+
+
+def _reap(p: subprocess.Popen) -> None:
+    try:
+        p.communicate(timeout=10)
+    except subprocess.TimeoutExpired:  # ASSUMED: give up reading rather than hang the request
+        pass
 
 
 _FENCED_JSON = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.S)
@@ -183,13 +213,15 @@ class ClaudeCliEngine:
         argv += ["--tools", ""]
         return argv
 
-    def _call(self, *, kind, model, effort, system_prompt, schema, prompt) -> tuple[dict, CallStats]:
+    def _call(self, *, kind, model, effort, system_prompt, schema, prompt, control) -> tuple[dict, CallStats]:
+        if control is not None:
+            control.raise_if_cancelled()  # e.g. a Deep pass cancelled between its two calls
         argv = self.build_argv(model=model, effort=effort, system_prompt=system_prompt, schema=schema)
         started = time.perf_counter()
         with tempfile.TemporaryDirectory(prefix="better-prompts-") as empty_cwd:
             try:
                 code, stdout, stderr = self.runner(
-                    argv, input=prompt, cwd=empty_cwd, timeout=self.timeout_s, env=child_env()
+                    argv, input=prompt, cwd=empty_cwd, timeout=self.timeout_s, env=child_env(), control=control
                 )
             except TimeoutError as e:
                 raise EngineError(f"Claude CLI timed out after {self.timeout_s:.0f}s") from e
@@ -217,35 +249,36 @@ class ClaudeCliEngine:
         )
         return payload, stats
 
-    def run_pass(self, req: PassRequest) -> PassResult:
+    def run_pass(self, req: PassRequest, control: CallControl | None = None) -> PassResult:
         payload, stats = self._call(
             kind="rewrite", model=req.model, effort=req.effort,
-            system_prompt=PASS_SYSTEM_PROMPT, schema=PASS_SCHEMA, prompt=build_pass_prompt(req),
+            system_prompt=PASS_SYSTEM_PROMPT, schema=PASS_SCHEMA, prompt=build_pass_prompt(req), control=control,
         )
         draft, questions, changes = parse_pass_payload(payload)
         return PassResult(draft=draft, questions=questions, changes=changes, stats=stats)
 
-    def run_audit(self, req: AuditRequest) -> AuditResult:
+    def run_audit(self, req: AuditRequest, control: CallControl | None = None) -> AuditResult:
         payload, stats = self._call(
             kind="audit", model=req.model, effort=req.effort,
-            system_prompt=AUDIT_SYSTEM_PROMPT, schema=AUDIT_SCHEMA, prompt=build_audit_prompt(req),
+            system_prompt=AUDIT_SYSTEM_PROMPT, schema=AUDIT_SCHEMA, prompt=build_audit_prompt(req), control=control,
         )
         items, summary = parse_audit_payload(payload)
         return AuditResult(items=items, summary=summary, stats=stats)
 
-    def run_rewrite(self, req: RewriteRequest) -> RewriteResult:
+    def run_rewrite(self, req: RewriteRequest, control: CallControl | None = None) -> RewriteResult:
         payload, stats = self._call(
             kind="voice", model=req.model, effort=req.effort,
             system_prompt=VOICE_SYSTEM_PROMPT, schema=REWRITE_SCHEMA, prompt=build_rewrite_prompt(req),
+            control=control,
         )
         draft, changes = parse_rewrite_payload(payload)
         return RewriteResult(draft=draft, changes=changes, stats=stats)
 
-    def run_meaning_audit(self, req: MeaningAuditRequest) -> MeaningAuditResult:
+    def run_meaning_audit(self, req: MeaningAuditRequest, control: CallControl | None = None) -> MeaningAuditResult:
         payload, stats = self._call(
             kind="meaning-audit", model=req.model, effort=req.effort,
             system_prompt=MEANING_AUDIT_SYSTEM_PROMPT, schema=MEANING_AUDIT_SCHEMA,
-            prompt=build_meaning_audit_prompt(req),
+            prompt=build_meaning_audit_prompt(req), control=control,
         )
         verdicts, summary = parse_meaning_audit_payload(payload)
         return MeaningAuditResult(verdicts=verdicts, summary=summary, stats=stats)
@@ -277,15 +310,30 @@ class FakeEngine:
     )
     TYPOS = {"teh": "the", "wrold": "world", "helo": "hello", "recieve": "receive"}
 
-    def __init__(self):
+    def __init__(self, *, delay_s: float = 0):
         self.calls: list[PassRequest | AuditRequest] = []
+        # delay_s > 0 makes each call take that long (tests and screenshots of a running pass);
+        # a cancel ends the wait at once, as killing the CLI would.
+        self.delay_s = delay_s
+
+    def _begin(self, req, control: CallControl | None) -> None:
+        if control is not None:
+            control.raise_if_cancelled()
+        deadline = time.monotonic() + self.delay_s
+        while time.monotonic() < deadline:
+            if control is not None and control.cancelled:
+                break
+            time.sleep(0.02)
+        if control is not None:
+            control.raise_if_cancelled()
+        self.calls.append(req)
 
     def _stats(self, kind, model, effort):
         return CallStats(kind=kind, model=model, effort=effort, wall_ms=0, cli_duration_ms=0,
                          cost_usd=0.0, usage={"input_tokens": 0, "output_tokens": 0})
 
-    def run_pass(self, req: PassRequest) -> PassResult:
-        self.calls.append(req)
+    def run_pass(self, req: PassRequest, control: CallControl | None = None) -> PassResult:
+        self._begin(req, control)
         body = re.sub(r"\b\w+\b", lambda m: self.TYPOS.get(m.group(0), m.group(0)), req.source.strip())
         draft = "# Clean prompt\n\n" + body
         changes = ["fixed typos (fake engine)"]
@@ -299,8 +347,8 @@ class FakeEngine:
         return PassResult(draft=draft, questions=questions, changes=changes,
                           stats=self._stats("rewrite", req.model, req.effort))
 
-    def run_audit(self, req: AuditRequest) -> AuditResult:
-        self.calls.append(req)
+    def run_audit(self, req: AuditRequest, control: CallControl | None = None) -> AuditResult:
+        self._begin(req, control)
         items = [
             AuditItem(kind="quote", source_excerpt=q, status="kept" if q in req.draft else "missing")
             for q in extract_quotes(req.source)
@@ -309,15 +357,15 @@ class FakeEngine:
         return AuditResult(items=items, summary=f"{len(items)} quotes, {missing} missing (fake engine)",
                            stats=self._stats("audit", req.model, req.effort))
 
-    def run_rewrite(self, req: RewriteRequest) -> RewriteResult:
-        self.calls.append(req)
+    def run_rewrite(self, req: RewriteRequest, control: CallControl | None = None) -> RewriteResult:
+        self._begin(req, control)
         text = self._LEAD_FILLER.sub(lambda m: (m.group(1) or m.group(2)).upper(), req.draft)
         text = re.sub(r"\b\w+\b", lambda m: self.PLAIN.get(m.group(0), m.group(0)), text)
         changes = ["plain words for corporate words; filler removed (fake engine)"] if text != req.draft else []
         return RewriteResult(draft=text, changes=changes, stats=self._stats("voice", req.model, req.effort))
 
-    def run_meaning_audit(self, req: MeaningAuditRequest) -> MeaningAuditResult:
-        self.calls.append(req)
+    def run_meaning_audit(self, req: MeaningAuditRequest, control: CallControl | None = None) -> MeaningAuditResult:
+        self._begin(req, control)
         verdicts = []
         for h in req.hunks:
             drift = "obstacle" in h["after"] and "obstacle" not in h["before"]

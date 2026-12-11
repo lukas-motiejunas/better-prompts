@@ -51,9 +51,9 @@ class Recorder:
         self.stdout = cli_json() if stdout is None else stdout
         self.returncode, self.stderr, self.exc = returncode, stderr, exc
 
-    def __call__(self, argv, *, input, cwd, timeout, env):
+    def __call__(self, argv, *, input, cwd, timeout, env, control=None):
         self.calls.append(
-            {"argv": argv, "input": input, "cwd": cwd, "timeout": timeout, "env": env,
+            {"argv": argv, "input": input, "cwd": cwd, "timeout": timeout, "env": env, "control": control,
              "cwd_existed": os.path.isdir(cwd), "cwd_listing": os.listdir(cwd)}
         )
         if self.exc:
@@ -332,3 +332,42 @@ def test_fake_rewrite_fixes_tells_and_makes_two_planted_meaning_changes():
                {"id": 2, "before": "we leverage it", "after": "we use it"}),
         model="opus", effort="high")).verdicts
     assert [(v.hunk, v.same) for v in verdicts] == [(1, False), (2, True)]
+
+
+# --- cancelling (tests/test_running.py proves the kill itself on real processes) ---------
+
+
+def test_the_runner_gets_the_runs_control_so_a_cancel_can_find_the_pid():
+    from better_prompts.running import CallControl
+
+    r, c = Recorder(), CallControl()
+    engine(r).run_pass(req(), control=c)
+    assert r.calls[0]["control"] is c
+
+
+@pytest.mark.parametrize("run", ["run_pass", "run_audit", "run_rewrite", "run_meaning_audit"])
+def test_a_cancelled_run_makes_no_further_cli_call(run):
+    from better_prompts.running import CallControl, Cancelled
+
+    requests = {"run_pass": req(), "run_audit": AuditRequest(source="s", draft="d", model="o", effort="high"),
+                "run_rewrite": _rw_req(), "run_meaning_audit": _ma_req()}
+    r, c = Recorder(), CallControl()
+    c.cancel()
+    with pytest.raises(Cancelled):
+        getattr(engine(r), run)(requests[run], control=c)
+    assert r.calls == []
+
+
+def test_the_fake_engine_can_be_slow_and_stops_when_cancelled():
+    import threading
+    import time
+
+    from better_prompts.running import CallControl, Cancelled
+
+    fake, c = FakeEngine(delay_s=30), CallControl()
+    threading.Timer(0.3, c.cancel).start()
+    t0 = time.perf_counter()
+    with pytest.raises(Cancelled):
+        fake.run_pass(req(), control=c)
+    assert time.perf_counter() - t0 < 5
+    assert FakeEngine().run_pass(req(), control=CallControl()).draft  # no delay by default
