@@ -231,6 +231,14 @@ input, select, textarea {
 .diff-stats { font-family: var(--sans); color: var(--muted); font-size: 0.82rem; margin: 0 0 0.5rem; }
 .audit-table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
 .audit-table th, .audit-table td { text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); padding: 0.35rem 0.4rem; }
+.audit-table .excerpt { font-family: var(--mono); font-size: 0.8rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.audit-table .note { color: var(--muted); margin-top: 0.25rem; }
+details.panel summary { cursor: pointer; list-style: none; }
+details.panel summary::-webkit-details-marker { display: none; }
+details.panel summary h3 { display: inline; }
+details.panel summary::before { content: "▸ "; color: var(--muted); font-size: 0.75rem; }
+details.panel[open] summary::before { content: "▾ "; }
+details.panel[open] summary { margin-bottom: 0.4rem; }
 .status { font-weight: 600; font-size: 0.78rem; border-radius: 999px; padding: 0.05rem 0.5rem; white-space: nowrap; }
 .status.kept { background: var(--ins-bg); color: var(--ins-fg); }
 .status.changed { background: var(--accent-soft); color: var(--text); }

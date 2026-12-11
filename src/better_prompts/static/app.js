@@ -112,7 +112,7 @@ function renderQuestions(rev) {
     const fs = el("fieldset", { className: "q", disabled: !editable });
     fs.dataset.qid = q.id;
     const legend = el("legend", { textContent: q.text });
-    if (q.stakes === "high") legend.append(el("span", { className: "stakes", textContent: "needs your answer" }));
+    if (q.stakes === "high" && q.answer == null) legend.append(el("span", { className: "stakes", textContent: "needs your answer" }));
     fs.append(legend);
     if (q.why) fs.append(el("p", { className: "why", textContent: q.why }));
     const name = `q-${q.id}`;
@@ -199,13 +199,15 @@ function renderAudit(rev) {
   table.append(el("tr", {}, el("th", { textContent: "Status" }), el("th", { textContent: "Kind" }), el("th", { textContent: "In the source" }), el("th", { textContent: "In the draft / note" })));
   const order = { missing: 0, changed: 1, kept: 2 };
   for (const it of [...items].sort((a, b) => order[a.status] - order[b.status])) {
-    const note = [it.draft_excerpt, it.note].filter(Boolean).join(" · ");
+    const inDraft = el("td");
+    if (it.draft_excerpt) inDraft.append(el("div", { className: "excerpt", textContent: it.draft_excerpt }));
+    if (it.note) inDraft.append(el("div", { className: "note", textContent: it.note }));
     table.append(
       el("tr", {},
         el("td", {}, el("span", { className: `status ${it.status}`, textContent: it.status })),
         el("td", { textContent: it.kind }),
-        el("td", { textContent: it.source_excerpt }),
-        el("td", { textContent: note })),
+        el("td", {}, el("div", { className: "excerpt", textContent: it.source_excerpt })),
+        inDraft),
     );
   }
   pane.append(table);
@@ -222,7 +224,10 @@ function renderRevision(rev) {
 
   const ch = $("#changes");
   ch.replaceChildren(...rev.changes.map((c) => el("li", { textContent: c })));
+  $("#c-count").textContent = String(rev.changes.length);
   $("#changes-panel").hidden = !rev.changes.length;
+  // Open on wide screens; on narrow ones it would push the result far down the page.
+  $("#changes-panel").open = window.matchMedia("(min-width: 901px)").matches;
 
   const f = $("#findings");
   f.replaceChildren(...rev.local_findings.map((x) => el("li", { textContent: `${x.kind}: ${x.excerpt}` })));
